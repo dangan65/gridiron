@@ -1,0 +1,30 @@
+# Warehouse + cache — never committed, never destroyed by a rebuild
+data/
+*.duckdb
+*.duckdb.wal
+
+# Process bookkeeping from `make dev`
+.api.pid
+.web.pid
+.proxy.pid
+.run/
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+
+# Node
+web/node_modules/
+web/dist/
+
+# Models + reports are reproducible artifacts
+models/*.txt
+models/*.pkl
+models/*.json
+!models/.gitkeep
+
+# OS
+.DS_Store

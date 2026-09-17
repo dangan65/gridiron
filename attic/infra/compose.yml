@@ -1,0 +1,33 @@
+# OPTIONAL path. The default is `make dev` — native processes, no container runtime.
+# Podman-compatible so it runs rootless without Docker Desktop:
+#   podman-compose -f infra/compose.yml up
+services:
+  caddy:
+    image: docker.io/library/caddy:2-alpine
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:80:80"
+      - "127.0.0.1:443:443"
+    volumes:
+      - ./Caddyfile.container:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - ../data/logs/caddy:/var/log/caddy
+    depends_on: [api, web]
+
+  api:
+    build: { context: .., dockerfile: infra/api.Containerfile }
+    restart: unless-stopped
+    volumes:
+      - ../data:/app/data      # warehouse survives rebuilds
+    expose: ["8000"]
+
+  web:
+    build: { context: .., dockerfile: infra/web.Containerfile }
+    restart: unless-stopped
+    volumes:
+      - ../web:/app
+      - /app/node_modules
+    expose: ["5173"]
+
+volumes:
+  caddy_data:

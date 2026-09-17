@@ -1,0 +1,29 @@
+# Native (default) path — Caddy fronts locally-running uvicorn and Vite.
+#   caddy run --config infra/Caddyfile
+# One-time, run by you, not by any agent:
+#   caddy trust
+{
+	local_certs
+	admin off
+}
+
+gridiron.localhost {
+	tls internal
+
+	# FastAPI keeps the /api prefix. Caddy does NOT strip it.
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	# Dashboard: Vite dev server. For a prod build, swap to file_server.
+	handle {
+		reverse_proxy web:5173
+		# root * /srv
+		# file_server
+	}
+
+	encode gzip
+	log {
+		output file /var/log/caddy/access.log
+	}
+}

@@ -1,0 +1,42 @@
+# Native (default) path — Caddy fronts locally-running uvicorn and Vite.
+#   caddy run --config infra/Caddyfile     (run from the REPO ROOT: paths below are
+#                                           relative to Caddy's working directory)
+# One-time, run by you, not by any agent:
+#   caddy trust
+#
+# PORT 8443, NOT 443: binding a port below 1024 requires root on macOS and Linux.
+# `make dev` runs unprivileged, so :443 fails with EACCES. If you want bare :443,
+# either `sudo caddy run --config infra/Caddyfile` or front it with a pf/iptables
+# redirect — but do not make `make dev` require root.
+{
+	local_certs
+	admin off
+}
+
+gridiron.localhost:8443 {
+	tls internal
+
+	# Bind BOTH stacks. macOS resolves *.localhost to ::1, not 127.0.0.1, so a
+	# v4-only bind produces "connection refused" from curl and the browser.
+	bind 127.0.0.1 ::1
+
+	# FastAPI keeps the /api prefix. Caddy does NOT strip it.
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+
+	# Dashboard: Vite dev server. For a prod build, swap to file_server.
+	handle {
+		reverse_proxy 127.0.0.1:5173
+		# root * web/dist
+		# file_server
+	}
+
+	encode gzip
+
+	# Relative to Caddy's CWD (the repo root) — NOT ../, which would write
+	# outside the project directory entirely.
+	log {
+		output file data/logs/caddy/access.log
+	}
+}
