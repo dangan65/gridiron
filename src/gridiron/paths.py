@@ -1,0 +1,35 @@
+"""Central path definitions.
+
+Every path in this project is resolved from the repo root (the directory
+containing ``pyproject.toml``), never from the process's current working
+directory, so the CLI behaves identically whether invoked as
+``uv run gridiron ...`` from the repo root or from anywhere else.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+
+def _find_project_root() -> Path:
+    here = Path(__file__).resolve()
+    for parent in here.parents:
+        if (parent / "pyproject.toml").exists():
+            return parent
+    raise RuntimeError(f"gridiron: could not locate project root above {here}")
+
+
+PROJECT_ROOT = _find_project_root()
+DATA_DIR = PROJECT_ROOT / "data"
+RAW_DIR = DATA_DIR / "raw"
+NFLVERSE_RAW_DIR = RAW_DIR / "nflverse"
+NEWS_RAW_DIR = RAW_DIR / "news"
+LOG_DIR = DATA_DIR / "logs"
+SUSPICIOUS_LOG = LOG_DIR / "suspicious_content.log"
+DUCKDB_PATH = DATA_DIR / "gridiron.duckdb"
+LINES_INBOX_DIR = DATA_DIR / "lines" / "inbox"
+LINES_UNPARSED_DIR = DATA_DIR / "lines" / "unparsed"
+
+DERIVED_DIR = DATA_DIR / "derived"
+SIGNALS_DIR = DERIVED_DIR / "signals"
+FEATURES_DIR = DERIVED_DIR / "features"

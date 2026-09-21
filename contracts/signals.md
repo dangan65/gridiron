@@ -119,6 +119,22 @@ reasons: the historical depth-chart series ends at 2024 and 62.5% of that table 
 untagged live feed (see `contracts/features.md`), and beat reporting is not archived in
 a form with honest timestamps.
 
+| Field | Type | Definition |
+|---|---|---|
+| `role_change_description` | string | what changed, in plain text |
+| `role_change_direction` | enum | `up` / `down` / `unclear` |
+| `role_change_evidence` | string | the source span the rule matched on |
+| `source_url` | string | provenance |
+| `observed_at` | timestamp | feed publication time |
+| `backtestable` | bool | always false |
+
+**Grain exception, ruled (D-0021):** `role_change` rows carry **null `season` and
+`week`**. An RSS item does not map onto a game week without inventing structure the
+archive cannot support, and inferring one would be a fragile heuristic dressed as data.
+Since the type is excluded from every backtest claim regardless, the honest grain is
+`(player_id, observed_at, signal_type)`. This is the one signal type that departs from
+the table's stated key, and it departs deliberately.
+
 ---
 
 ## Confidence scoring

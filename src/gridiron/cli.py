@@ -1,0 +1,224 @@
+"""gridiron — typer CLI entry point.
+
+Phase 1 implements ``ingest`` end to end (nflverse + news -> Parquet cache -> DuckDB
+views). Every other command is a stub that fails loud with a clear "not built yet"
+message and a nonzero exit code, so `make <target>` fails clearly rather than with an
+ImportError or, worse, silently doing nothing.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import typer
+
+from gridiron.features import build as features_build
+from gridiron.ingest import news as news_ingest
+from gridiron.ingest import nflverse as nflverse_ingest
+from gridiron.ingest import warehouse as warehouse_mod
+from gridiron.paths import DUCKDB_PATH
+from gridiron.signals import build as signals_build
+
+app = typer.Typer(add_completion=False, help="Gridiron — local NFL player-prop projection engine.")
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+logger = logging.getLogger("gridiron.cli")
+
+_KNOWN_SOURCES = {"nflverse", "news", "lines", "weather"}
+_NOT_YET_BUILT = {
+    "lines": (
+        "posted prop lines are hand-pasted into data/lines/inbox/ and parsed by "
+        "'gridiron lines parse' — this lands in Phase 6, blocked on the Phase 5 "
+        "calibration gate. See contracts/lines.md."
+    ),
+    "weather": (
+        "forecast weather (Open-Meteo) is keyless but only needed for upcoming games "
+        "and is not built in Phase 1 — history comes entirely from load_pbp/"
+        "load_schedules, already covered by the 'nflverse' source."
+    ),
+}
+
+
+def _parse_seasons(season: int | None, seasons: str | None) -> list[int]:
+    if seasons:
+        parsed = sorted({int(s.strip()) for s in seasons.split(",") if s.strip()})
+        if not parsed:
+            raise typer.BadParameter("--seasons was given but parsed to an empty list")
+        return parsed
+    if season is not None:
+        return [season]
+    raise typer.BadParameter("pass --season <year> or --seasons <comma,separated,years>")
+
+
+@app.command()
+def ingest(
+    season: int | None = typer.Option(None, help="Single season to ingest, e.g. 2025."),
+    seasons: str | None = typer.Option(None, help="Comma-separated seasons, e.g. 2016,2017,2018."),
+    week: int | None = typer.Option(
+        None, help="Informational only in Phase 1 — nflverse tables are ingested at season grain."
+    ),
+    sources: str = typer.Option(
+        "nflverse", help="Comma-separated: nflverse, news. 'lines'/'weather' are not built yet."
+    ),
+    refresh: bool = typer.Option(
+        False, "--refresh", help="Force re-pull even if the Parquet cache already covers the season."
+    ),
+) -> None:
+    """Pull nflverse tables (and optionally news RSS) into the Parquet cache, then
+    (re)register the DuckDB warehouse views over that cache."""
+    years = _parse_seasons(season, seasons)
+    wanted = {s.strip() for s in sources.split(",") if s.strip()}
+
+    unknown = wanted - _KNOWN_SOURCES
+    if unknown:
+        raise typer.BadParameter(f"unknown source(s): {sorted(unknown)} — known: {sorted(_KNOWN_SOURCES)}")
+
+    for not_yet, why in _NOT_YET_BUILT.items():
+        if not_yet in wanted:
+            typer.echo(f"gridiron: '{not_yet}' source requested but not built yet — {why}", err=True)
+            wanted.discard(not_yet)
+
+    if "nflverse" in wanted:
+        typer.echo(f"ingesting nflverse tables for seasons {years} (refresh={refresh})")
+        summary = nflverse_ingest.ingest_all(years, refresh=refresh)
+        for table, counts in summary["tables"].items():
+            typer.echo(f"  {table}: {counts}")
+        typer.echo(
+            f"  snap_counts -> players.pfr_id crosswalk rate: "
+            f"{summary['snap_crosswalk_rate']:.4%} (floor "
+            f"{nflverse_ingest.SNAP_CROSSWALK_MIN_RATE:.4%})"
+        )
+
+        typer.echo("registering DuckDB warehouse views")
+        con = warehouse_mod.open_warehouse()
+        views = warehouse_mod.register_views(con)
+        con.close()
+        typer.echo(f"  warehouse: {DUCKDB_PATH} ({len(views)} views: {sorted(views)})")
+
+    if "news" in wanted:
+        typer.echo("pulling news/injury RSS feeds")
+        news_summary = news_ingest.ingest_news()
+        for source, counts in news_summary["sources"].items():
+            typer.echo(f"  {source}: {counts}")
+        if news_summary["total_new"] == 0:
+            typer.echo("  (0 new items — idempotent re-run or feeds unchanged since last pull)")
+
+    typer.echo("done.")
+
+
+@app.command()
+def warehouse() -> None:
+    """(Re)register DuckDB views over whatever Parquet cache currently exists, without
+    pulling anything new. Useful after a manual cache edit or a partial ingest."""
+    con = warehouse_mod.open_warehouse()
+    views = warehouse_mod.register_views(con)
+    con.close()
+    typer.echo(f"warehouse: {DUCKDB_PATH} ({len(views)} views: {sorted(views)})")
+
+
+@app.command()
+def signals(
+    season: int | None = typer.Option(None, help="Single season to build signals for, e.g. 2025."),
+    seasons: str | None = typer.Option(None, help="Comma-separated seasons, e.g. 2016,2017,2018."),
+) -> None:
+    """Build Phase 2's availability model: P(active), P(used | active), beneficiary
+    mapping, and (live-only) role-change signals, into the `signals` table per
+    contracts/signals.md. Trains walk-forward over every season already in the
+    warehouse regardless of which seasons are requested here; --season/--seasons only
+    controls which seasons' rows are written out."""
+    years = _parse_seasons(season, seasons)
+    typer.echo(f"building signals for seasons {years} (walk-forward over full warehouse history)")
+    summary = signals_build.build_signals(years)
+
+    typer.echo(f"  availability: {summary['availability']['n_rows']} rows")
+    typer.echo(f"  usage_given_active: {summary['usage_given_active']['n_rows']} rows")
+    typer.echo(f"  beneficiary: {summary['beneficiary']['n_rows']} rows")
+    role = summary["role_change"]
+    typer.echo(
+        f"  role_change (live-only): {role['n_rows']} rows"
+        + ("" if role.get("ollama_available") else " — Ollama unavailable, rule-based fallback used")
+    )
+    typer.echo(f"  per-season row counts: {summary['per_season_row_counts']}")
+    typer.echo("done.")
+
+
+# --- stubs for later phases -------------------------------------------------------
+# Each fails loud with a clear message rather than silently doing nothing or raising
+# an ImportError, so `make <target>` on an unstarted phase is unambiguous.
+
+
+def _stub(command: str, phase: str) -> None:
+    typer.echo(f"gridiron: '{command}' is not implemented yet — lands in {phase}.", err=True)
+    raise typer.Exit(code=1)
+
+
+@app.command()
+def features(
+    season: int | None = typer.Option(None, help="Single season to build features for, e.g. 2025."),
+    seasons: str | None = typer.Option(None, help="Comma-separated seasons, e.g. 2016,2017,2018."),
+) -> None:
+    """Build Phase 3's feature table: Opportunity, Efficiency, Environment, and
+    Availability (from Phase 2's `signals`), keyed (season, week, player_id), into
+    the `features` table per contracts/features.md. Every trailing window is fit
+    walk-forward over the full warehouse history regardless of which seasons are
+    requested here; --season/--seasons only controls which seasons' rows are written
+    out."""
+    years = _parse_seasons(season, seasons)
+    typer.echo(f"building features for seasons {years} (walk-forward over full warehouse history)")
+    con = warehouse_mod.open_warehouse()
+    try:
+        summary = features_build.build_features(con, years)
+    finally:
+        con.close()
+
+    typer.echo(f"  columns: {summary['n_columns']}")
+    typer.echo(f"  per-season row counts: {summary['per_season_row_counts']}")
+    for s in years:
+        rates = summary["per_season_null_rates"].get(s, {})
+        thin = {c: r for c, r in rates.items() if r > 0.5}
+        if thin:
+            typer.echo(f"  season {s} — columns >50% null: {thin}")
+    typer.echo("done.")
+
+
+@app.command()
+def train(seasons: str | None = typer.Option(None)) -> None:
+    _stub("train", "Phase 4 (distributional models)")
+
+
+@app.command()
+def calibrate(seasons: str | None = typer.Option(None), report: str | None = typer.Option(None)) -> None:
+    _stub("calibrate", "Phase 5 (the calibration gate)")
+
+
+@app.command()
+def backtest(seasons: str | None = typer.Option(None), report: str | None = typer.Option(None)) -> None:
+    _stub("backtest", "Phase 5 (the calibration gate)")
+
+
+@app.command()
+def ev(season: int | None = typer.Option(None), report: str | None = typer.Option(None)) -> None:
+    _stub("ev", "Phase 6 (lines + de-vig + EV)")
+
+
+@app.command()
+def report(season: int | None = typer.Option(None), out: str | None = typer.Option(None)) -> None:
+    _stub("report", "Phase 7 (report + weekly loop)")
+
+
+@app.command()
+def weekly(season: int | None = typer.Option(None)) -> None:
+    _stub("weekly", "Phase 7 (report + weekly loop)")
+
+
+lines_app = typer.Typer(help="Posted-line archive (Phase 6).")
+app.add_typer(lines_app, name="lines")
+
+
+@lines_app.command("parse")
+def lines_parse(week_dir: str = typer.Option("data/lines/inbox")) -> None:
+    _stub("lines parse", "Phase 6 (lines + de-vig + EV)")
+
+
+if __name__ == "__main__":
+    app()

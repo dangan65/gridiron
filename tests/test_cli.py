@@ -1,0 +1,48 @@
+"""Smoke tests for the typer CLI — help text loads, unimplemented commands fail loud
+with a nonzero exit rather than an ImportError or a silent no-op, and unknown sources
+are rejected."""
+
+from __future__ import annotations
+
+from typer.testing import CliRunner
+
+from gridiron.cli import app
+
+runner = CliRunner()
+
+
+def test_help_lists_all_commands() -> None:
+    result = runner.invoke(app, ["--help"])
+    assert result.exit_code == 0
+    for cmd in ("ingest", "warehouse", "features", "train", "calibrate", "lines"):
+        assert cmd in result.stdout
+
+
+def test_unimplemented_phase_commands_fail_loud() -> None:
+    # 'features' (Phase 3) and 'signals' (Phase 2) are implemented and excluded here;
+    # see test_features_requires_season_or_seasons below for its own argument check.
+    for cmd in ("train", "calibrate", "backtest", "ev", "report", "weekly"):
+        result = runner.invoke(app, [cmd])
+        assert result.exit_code == 1
+        assert "not implemented yet" in result.output
+
+
+def test_features_requires_season_or_seasons() -> None:
+    result = runner.invoke(app, ["features"])
+    assert result.exit_code != 0
+
+
+def test_lines_parse_stub_fails_loud() -> None:
+    result = runner.invoke(app, ["lines", "parse"])
+    assert result.exit_code == 1
+    assert "not implemented yet" in result.output
+
+
+def test_ingest_rejects_unknown_source() -> None:
+    result = runner.invoke(app, ["ingest", "--season", "2019", "--sources", "not_a_real_source"])
+    assert result.exit_code != 0
+
+
+def test_ingest_requires_season_or_seasons() -> None:
+    result = runner.invoke(app, ["ingest"])
+    assert result.exit_code != 0

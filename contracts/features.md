@@ -19,6 +19,21 @@ crosswalked to it on ingest; see "ID crosswalk" below.
 players on a roster that week, whether or not they played; the availability model needs
 the zeros.
 
+**Context columns** (carried, not modelled as signal): `position`, `team`,
+`opponent_team`. `opp_pos_rank_L4` is position-specific and unusable without them.
+
+**Population:** `rosters_weekly.status IN ('ACT','INA')`, `game_type = 'REG'`. Players
+on `RES` (injured reserve) are excluded, which is correct ex ante — a player on IR is
+genuinely not expected to play. Measured consequence: **86 of 61,975 player-weeks
+(0.14%) that recorded offensive snaps have no feature row**, late activations the
+archive's status snapshot did not catch. Accepted; see D-0025.
+
+**`_L1` means "the most recent prior row in this population," not literally week N−1.**
+When a player has no row in an intervening week — bye, IR stint, roster gap — the window
+reaches back to his last present row. This is backward-looking and therefore conservative,
+never leakage, but it is not the same thing as a calendar lag and code that assumes
+otherwise will disagree with the table in about 1 case in 8,000.
+
 ---
 
 ## The one rule that outranks the others
@@ -56,6 +71,8 @@ lead importance; if they do not, Phase 5 treats that as a leakage smell, not a s
 | `air_yards_share_L1` / `_L3` | share of team air yards | `load_player_stats.air_yards_share` (native) | ends N−1 |
 | `wopr_L3` | weighted opportunity rating | `load_player_stats.wopr` (native) | ends N−1 |
 | `carry_share_L1` / `_L3` / `_std` | player carries ÷ team carries | derived from `carries` | ends N−1 |
+| `carry_share_d3` | delta, as above | derived | ends N−1 |
+| `air_yards_share_d3` | delta, as above | derived | ends N−1 |
 | `adot_L3` | `receiving_air_yards ÷ targets` | `load_player_stats` | ends N−1 |
 | `rz20_touches_L3` / `rz10_touches_L3` | carries + targets inside the 20 / inside the 10 | **`load_pbp`, `yardline_100 <= 20` / `<= 10`** | ends N−1 |
 | `rz20_share_L3` | player RZ touches ÷ team RZ touches | derived from pbp | ends N−1 |
@@ -105,6 +122,11 @@ the coverage series shows a cliff that is not real.
 Each expressed as a **deviation from the player's own trailing baseline**, so that
 players due to regress surface automatically instead of being modeled as permanently hot.
 
+**The baseline is season-to-date and resets each season.** A player's deviation is
+measured against who he has been *this year*, not across his career. This is a ruling on
+genuinely ambiguous wording (D-0024), chosen because roles change between seasons far
+more than within them.
+
 | Column | Definition | Source |
 |---|---|---|
 | `ypc_L3_dev` | yards per carry, L3 minus season-to-date baseline | `rushing_yards ÷ carries` |
@@ -112,6 +134,12 @@ players due to regress surface automatically instead of being modeled as permane
 | `yac_per_rec_L3_dev` | YAC per reception, same form | `receiving_yards_after_catch` |
 | `catch_rate_L3_dev` | `receptions ÷ targets`, same form | `load_player_stats` |
 | `racr_L3` | receiving yards ÷ air yards | `load_player_stats.racr` (native) |
+| `td_per_rz_touch_L3_dev` | TDs per red-zone touch, L3 minus season-to-date baseline | derived from `pbp` |
+
+`td_per_rz_touch_L3_dev` is **the classic trap**, named as such by
+`projection-methodology`: touchdown rate on red-zone work regresses hard, and a player
+riding a hot conversion streak looks like a different player than he is. It is carried in
+deviation form precisely so the model can regress it rather than extrapolate it.
 
 Efficiency is noisier than opportunity and is weighted accordingly. It is included to
 let the model regress it, not to chase it.
@@ -123,7 +151,7 @@ let the model regress it, not to chase it.
 | Column | Definition | Source | Note |
 |---|---|---|---|
 | `implied_team_total` | derived properly from `spread_line` and `total_line` | `load_schedules` | not a raw total |
-| `spread_line` | posted game spread | `load_schedules` | 0% null 2016–2025 |
+| `spread_line` | posted game spread, **signed team-relative** (positive = this row's team favored) | `load_schedules` | 0% null 2016–2025 |
 | `total_line` | posted game total | `load_schedules` | 0% null 2016–2025 |
 | `wind` | wind speed | `load_pbp` / `load_schedules` | **see missingness rule** |
 | `wind_is_missing` | boolean indicator | derived | **mandatory companion** |

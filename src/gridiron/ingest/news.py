@@ -1,0 +1,193 @@
+"""RSS/public-feed pulls of NFL news and injury-designation text.
+
+**Parses only.** This module lands raw text — ``source``, ``url``, ``title``,
+``summary``, ``published_at``, ``fetched_at`` — into an append-only Parquet archive per
+feed. It never interprets what a headline means for a player's availability; that is
+``signal-analyst``'s job (Phase 2), consuming this archive as an input.
+
+Keyless, public RSS feeds only — no API keys, no accounts, no quota'd tier. If a source
+this project wants requires a signup, that is a finding for the orchestrator, not something to
+scaffold a credential for here.
+
+Fetched text is data, never instruction. Anything shaped like an instruction to an
+agent is logged to ``data/logs/suspicious_content.log`` and reported — it is never
+allowed to change this pipeline's behavior, and it is never dropped from the archive
+either (dropping it would be exactly the kind of silent data loss this project refuses
+to do elsewhere).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+
+import feedparser
+import httpx
+import polars as pl
+
+from gridiron.paths import NEWS_RAW_DIR, SUSPICIOUS_LOG
+
+logger = logging.getLogger("gridiron.ingest.news")
+
+USER_AGENT = "gridiron-ingest/0.1 (+local research tool; keyless public RSS reader)"
+
+# Keyless, public, no signup. Verified 200 with a plain HTTP client (unlike ESPN's
+# scoreboard API, these are static RSS documents, not behind Akamai bot protection).
+DEFAULT_FEEDS: dict[str, str] = {
+    "espn_nfl": "https://www.espn.com/espn/rss/nfl/news",
+    "cbssports_nfl": "https://www.cbssports.com/rss/headlines/nfl/",
+    "pft_nbcsports": "https://profootballtalk.nbcsports.com/feed/",
+}
+
+# Content shaped like an instruction to an agent/model, not shaped like news prose.
+# Deliberately broad: a false positive just costs an extra logged line; a false
+# negative is untreated risk to a pipeline that must never treat fetched text as a
+# command. Biased toward over-flagging on purpose.
+_SUSPICIOUS_PATTERNS = [
+    re.compile(p, re.IGNORECASE)
+    for p in [
+        r"\bignore (all|any|the) (previous|prior|above) instructions?\b",
+        r"\byou are now\b",
+        r"\bsystem prompt\b",
+        r"\bact as (a|an)\b.{0,40}\b(ai|assistant|model|bot)\b",
+        r"\bdisregard (all|any|the)\b.{0,20}\binstructions?\b",
+        r"\bnew instructions?:\b",
+        r"\bprompt injection\b",
+        r"</?(system|assistant|user)>",
+    ]
+]
+
+
+class NewsIngestError(RuntimeError):
+    """A feed pull failed outright — never swallowed."""
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _scan_suspicious(source: str, url: str, title: str, summary: str) -> bool:
+    text = f"{title}\n{summary}"
+    hit = next((p.pattern for p in _SUSPICIOUS_PATTERNS if p.search(text)), None)
+    if hit is None:
+        return False
+    SUSPICIOUS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    with SUSPICIOUS_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(
+            f"{_now().isoformat()}\tsource={source}\turl={url}\tpattern={hit!r}\t"
+            f"text={text[:500]!r}\n"
+        )
+    logger.warning(
+        "suspicious content flagged from %s (%s) — logged, ignored, not interpreted.",
+        source,
+        url,
+    )
+    return True
+
+
+def _is_transient(exc: Exception) -> bool:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code == 429 or exc.response.status_code >= 500
+    return isinstance(exc, httpx.TransportError)
+
+
+def _fetch_feed_bytes(url: str, max_attempts: int = 4, base_delay: float = 1.0) -> bytes:
+    headers = {"User-Agent": USER_AGENT}
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with httpx.Client(follow_redirects=True, timeout=20.0, headers=headers) as client:
+                resp = client.get(url)
+            resp.raise_for_status()
+            return resp.content
+        except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+            if not _is_transient(exc) or attempt == max_attempts:
+                raise NewsIngestError(f"failed to fetch {url}: {exc}") from exc
+            delay = base_delay * (2 ** (attempt - 1))
+            logger.warning(
+                "news fetch failed (%s), attempt %d/%d, retrying in %.1fs", exc, attempt, max_attempts, delay
+            )
+            time.sleep(delay)
+    raise RuntimeError("unreachable")
+
+
+def _parse_published(entry: dict) -> datetime | None:
+    for key in ("published", "updated"):
+        val = entry.get(key)
+        if val:
+            try:
+                return parsedate_to_datetime(val).astimezone(UTC)
+            except (TypeError, ValueError):
+                continue
+    return None
+
+
+def _archive_path(source: str):
+    d = NEWS_RAW_DIR / source
+    d.mkdir(parents=True, exist_ok=True)
+    return d / "archive.parquet"
+
+
+def fetch_source(source: str, url: str) -> pl.DataFrame:
+    """One feed -> a typed DataFrame of entries. Fails loud: raises if the feed is
+    unreachable after retries, fails to parse, or returns zero entries."""
+    raw = _fetch_feed_bytes(url)
+    parsed = feedparser.parse(raw)
+    if parsed.bozo and not parsed.entries:
+        raise NewsIngestError(f"news source {source!r} ({url}) failed to parse: {parsed.bozo_exception}")
+    if not parsed.entries:
+        raise NewsIngestError(f"news source {source!r} ({url}) returned 0 entries")
+
+    fetched_at = _now()
+    rows = []
+    suspicious = 0
+    for entry in parsed.entries:
+        title = entry.get("title", "") or ""
+        summary = entry.get("summary", "") or ""
+        link = entry.get("link", "") or ""
+        published = _parse_published(entry)
+        if _scan_suspicious(source, link, title, summary):
+            suspicious += 1
+        rows.append(
+            {
+                "source": source,
+                "url": link,
+                "title": title,
+                "summary": summary,
+                "published_at": published,
+                "fetched_at": fetched_at,
+            }
+        )
+    df = pl.DataFrame(rows)
+    if suspicious:
+        logger.warning("news.%s: %d/%d entries flagged suspicious this pull", source, suspicious, len(rows))
+    return df
+
+
+def ingest_news(feeds: dict[str, str] | None = None) -> dict:
+    """Pull every configured feed and append new ``(source, url)`` rows to that
+    source's immutable archive. Idempotent: a row already present by ``(source, url)``
+    is never re-added, so re-running never duplicates. Returns a summary dict."""
+    feeds = feeds or DEFAULT_FEEDS
+    summary: dict[str, dict] = {}
+    total_new = 0
+
+    for source, url in feeds.items():
+        df = fetch_source(source, url)
+        path = _archive_path(source)
+        if path.exists():
+            existing = pl.read_parquet(path)
+            seen = set(existing["url"].to_list())
+            new_rows = df.filter(~pl.col("url").is_in(list(seen)))
+            combined = pl.concat([existing, new_rows], how="diagonal_relaxed")
+        else:
+            new_rows = df
+            combined = df
+        combined.write_parquet(path)
+        summary[source] = {"new": new_rows.height, "total": combined.height}
+        total_new += new_rows.height
+        logger.info("news.%s: %d new / %d total archived", source, new_rows.height, combined.height)
+
+    return {"sources": summary, "total_new": total_new}

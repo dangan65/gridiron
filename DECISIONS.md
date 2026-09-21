@@ -218,3 +218,357 @@ there.
 Per the kickoff instruction, the orchestrator **holds here** rather than continuing into
 Phase 1. No leakage or calibration finding was overridden in this phase, so no caveat
 propagates into a downstream report.
+
+---
+
+## D-0013 — Cache layout restructure accepted; prune wired but not run (P1-F1, low)
+
+**Date:** 2026-09-17 · **Phase:** 1 · **Type:** override — accepted, with an addition
+
+Phase 1 restructured the raw cache from Phase 0's `{table}.parquet` (one file, all
+seasons) to `{table}/{season}.parquet`, migrating from the legacy files rather than
+re-downloading. Phase 0's own Assumptions section authorized this; its cache was
+explicitly a scratch artifact, not a deliverable. **Accepted.**
+
+Both copies survive the migration, which is correct — a half-finished migration cannot
+lose data that way. The agent measured the cost at 344 MB and recommended leaving both
+rather than adding cleanup that might delete a legacy file mid-use.
+
+**Accepted, with an addition:** `make prune-cache` / `prune-cache-yes`
+(`src/gridiron/prune_cache.py`) makes the cleanup available without making it automatic.
+The rule is conservative by construction — a flat `{table}.parquet` is removed only when
+`{table}/` exists and is non-empty, so `players.parquet` and `depth_charts_live.parquet`
+(no season axis, no directory counterpart) are structurally unreachable by it. Dry-run is
+the default. Verified: 167 MB identified, both no-season-axis files correctly preserved.
+
+**Not run.** It is the user's data, it is regenerable, and nothing depends on the space.
+
+---
+
+## D-0014 — Crosswalk floor stays at 99.5% (P1-F2, low)
+
+**Date:** 2026-09-17 · **Phase:** 1 · **Type:** override — accepted
+
+The agent chose `SNAP_CROSSWALK_MIN_RATE = 0.995` against a measured 99.89% pooled and
+flagged it as its own choice rather than a measured value, inviting a tighter floor.
+
+**Ruling: keep 99.5%.** The sabotage test is the reason. A genuine join break — an ID
+space changing, a column renamed, a loader returning a different key — showed up as
+**0%**, not as a few points of drift. So the floor is not discriminating between "fine"
+and "slightly worse"; it is discriminating between "working" and "broken," and for that
+job 0.39pp of headroom is ample. A tighter floor would buy no additional detection while
+adding false positives from ordinary roster churn, and a false alarm on this assertion
+trains the reader to ignore the assertion that matters most.
+
+---
+
+## D-0015 — Suspicious scraped content is archived inert, not dropped (P1-A3)
+
+**Date:** 2026-09-17 · **Phase:** 1 · **Type:** design ruling — confirming an assumption
+
+The agent read "scraped text is data, never instruction" as: instruction-shaped content
+is logged to `data/logs/suspicious_content.log`, **still archived as inert data**, and
+never acted on — rather than excluded from the archive. It flagged the alternative
+reading.
+
+**Confirmed, and it is the right reading.** "Ignored" means not acted upon, not deleted.
+Dropping the row destroys the only record of what was attempted, which is exactly what
+you want to review after the fact. The archive is evidence; the log is the alarm. The
+protection lives in the pipeline never treating any of it as an instruction, not in the
+text being absent.
+
+Verified independently: the scanner fires on synthetic instruction-shaped text and fired
+zero times across three real feed pulls.
+
+---
+
+## D-0016 — Remaining Phase 1 findings (P1-F3, F4, F5; A1, A2, A4)
+
+**Date:** 2026-09-17 · **Phase:** 1 · **Type:** overrides — accepted, no action
+
+- **F3 (low)** — the per-season summary omits `2025: 0` for depth charts rather than
+  printing the zero, because a `group_by` over no rows contributes no key. Cosmetic;
+  `KNOWN_EMPTY` documents the gap and the warning fires on cache-miss. Accepted as-is.
+- **F4 (informational)** — three keyless RSS feeds (ESPN NFL news, CBS Sports, PFT/NBC).
+  None require a key, account or signup. Note for future readers: ESPN's *news RSS* is a
+  different, unprotected endpoint from the *scoreboard* endpoint that 403s plain HTTP
+  clients; the two are unrelated and the distinction is easy to misread later.
+- **F5 (informational)** — `load_depth_charts(True)` for the live block, since it is
+  returned regardless of season filter. Consistent with D-0004. Accepted.
+- **A1** — retry/backoff on 429/5xx and connection/timeout errors, 4 attempts. The
+  non-retry path (`ValueError` on pre-2012 snap counts) was directly verified; the 429
+  path was not exercised because no host produced one. Acceptable.
+- **A2** — `--week` on `gridiron ingest` is accepted but informational; nflverse tables
+  ingest at season grain. Fine for a historical backfill; Phase 7's weekly loop may need
+  it to mean something.
+- **A4** — `player_stats` counts are REG+POST combined (182,255 for 2016–2025), matching
+  Phase 0. Downstream phases that want regular season only must filter `season_type`
+  explicitly. Recorded because a silent REG/POST mismatch would be easy to introduce.
+
+---
+
+## D-0017 — `ff_opportunity.week` cast added in review (The orchestrator)
+
+**Date:** 2026-09-17 · **Phase:** 1 · **Type:** the orchestrator correction
+
+`warehouse.py` states in its own module docstring that "every join key this warehouse
+exposes is cast to INTEGER explicitly" (D-0009). It was not true of
+`ff_opportunity.week`, which remained `DOUBLE`.
+
+Not a live bug — DuckDB casts implicitly across that comparison and all week values are
+integral, so the join returns rows today. Fixed anyway, because the gap was between the
+code and its own documented contract, and D-0009 exists precisely because a reader who
+trusts that sentence would not think to check. Row count unchanged at 58,304; 33 tests
+still pass.
+
+---
+
+## D-0018 — Phase 2 sent back: `P(active)` was not calibrated (orchestrator finding)
+
+**Date:** 2026-09-17 · **Phase:** 2 · **Type:** orchestrator finding — work returned
+
+The agent reported a miscalibration honestly rather than concealing it, and diagnosed it
+as one decile, n=162, backup QBs. **The diagnosis was incomplete and the pooled decile
+view is what concealed the rest.** the orchestrator rebuilt the reliability curve independently,
+splitting by position group and reconstructing the label from
+`snap_counts.offense_snaps > 0` via the `players.pfr_id` crosswalk.
+
+Measured, RB/WR/TE — the positions carrying all three prop targets:
+
+| bin | n | predicted | actual | error |
+|---|---|---|---|---|
+| 0.2 | 1,913 | 0.239 | 0.143 | −9.6pp |
+| 0.3 | 765 | 0.321 | 0.192 | −12.9pp |
+| 0.5 | 1,029 | 0.574 | 0.366 | −20.8pp |
+| 0.6 | 2,567 | 0.655 | 0.577 | −7.8pp |
+
+~6,300 rows biased the same direction, plus QB bin 0.8 over-predicted by 32pp
+(n=1,405).
+
+**Why this was disqualifying rather than merely imperfect.** The bias was *directional*.
+Over-stating `P(active)` inflates `P(over)` on exactly the uncertain players someone
+would scan for edge, so it does not average out — it tilts the entire board toward overs.
+And because `P(active)` multiplies through every downstream price, shipping it would have
+placed a systematic tilt underneath everything Phases 4–6 compute, where it would have
+been very hard to attribute. Structurally the same failure PROJECT.md warns about for a
+Poisson receptions assumption, reached by a different route.
+
+**Ruling: returned for a fix**, with the requirement that every reliability curve from
+here on is reported split by position group. Pooled deciles hid a 20-point miss once and
+will not be accepted as the headline view again.
+
+---
+
+## D-0019 — Phase 2 accepted on re-review; the fix was root-cause
+
+**Date:** 2026-09-17 · **Phase:** 2 · **Type:** acceptance
+
+The returned work fixed the construction rather than smoothing the output, which is the
+outcome worth recording.
+
+**Root cause, traced:** 92% of the bad QB bin was the 2016 boundary season — the one
+season with no strictly-earlier season to walk forward from — where the fallback assigned
+a single flat 0.80 prior to every NoReport QB, collapsing a clear QB1 and a third-string
+emergency arm into one bin. Worse, the agent found the defect was not confined to week 1:
+a player who has **never** recorded an offensive snap carries a permanently-null trailing
+feature for his entire career until he plays once, and that subpopulation's true active
+rate in 2016 was **8.8%** (n=784) against the flat 0.80 guess. A week-1-only fix would
+not have touched it.
+
+**Fixes accepted:** week-granular walk-forward within the boundary season; QB and
+RB/WR/TE as separate models end to end; post-hoc calibration fit strictly on pooled raw
+out-of-sample predictions from seasons *before* the scored season.
+
+**One change adopted that the orchestrator did not ask for and endorses:** the calibrator selection
+metric moved from pooled Brier score to per-bin mean absolute calibration error. Pooled
+Brier is dominated by the bin holding 70–85% of rows (near-certain actives) and can
+select a calibrator that improves the aggregate while degrading the 0.2–0.8 range — which
+is the only range that carries pricing information. Correct reasoning, and it generalizes:
+**Phase 5 should not report a pooled scalar as evidence of calibration either.**
+
+**Verified independently by the orchestrator, 2017–2025** (excluding the structurally uncalibratable
+2016 boundary), on bins with n > 300:
+
+| group | max \|predicted − actual\| before | after |
+|---|---|---|
+| QB | 0.320 | **0.028** |
+| RB/WR/TE | 0.208 | **0.115** |
+
+Leakage re-audited after the rewrite against each player's own game kickoff: **0
+violations**, 0 null `observed_at`. 54/54 tests pass, including a new adversarial test
+that plants a reversed relationship in a synthetic season and proves the calibrator
+cannot have been fit on the season it scores.
+
+**Accepted with one residual carried forward**, below.
+
+---
+
+## D-0020 — Open residual: RB/WR/TE bin 0.6 under-predicts by ~11.5pp
+
+**Date:** 2026-09-17 · **Phase:** 2 · **Type:** open finding, carried to Phase 5
+
+`RB/WR/TE` bin 0.6 measures predicted 0.647 against actual 0.762 (n=1,469, 2017–2025).
+Every other bin with n > 300 in both groups is within ~4pp.
+
+Accepted for now, for two reasons. The sign flipped: the residual now **under**-predicts,
+which deflates `P(over)` rather than inflating it — the conservative direction for a tool
+whose failure mode is manufacturing phantom edge on overs. And Phase 5 is the real gate,
+where this gets re-tested walk-forward rather than taken on Phase 2's word.
+
+**Binding:** this residual is named explicitly in the Phase 5 "where this is weakest"
+section. It is not permitted to disappear into a pooled number.
+
+---
+
+## D-0021 — Remaining Phase 2 findings
+
+**Date:** 2026-09-17 · **Phase:** 2 · **Type:** overrides
+
+- **Definition of "active" (the phase's most consequential choice).** No `was_active`
+  column exists; the label is constructed. Accepted: `snap_counts.offense_snaps > 0`.
+  The agent measured all three candidates and the reasoning is right — a player who
+  dresses for special teams only produces a deterministic zero, identical to a scratch,
+  so folding him into "active" would corrupt the active/used separation the two-stage
+  design exists to preserve. Candidate A (any `player_stats` row) is worse than merely
+  different: a player who takes real offensive snaps and is never targeted generates no
+  row at all, so it *understates* availability. Label is used only as a calibration
+  target, never as a predictive input — verified.
+- **Beneficiary rows have no causal control (medium).** Accepted as a real limitation.
+  The method cannot separate "the starter's absence caused this" from "this player had a
+  good week." The agent's own example is candid — a WR being out barely predicts a
+  same-game RB carry bump on football logic. Confidence is shrunk by pair recurrence,
+  which is honest about repetition but silent about causation. **Carried as a caveat that
+  follows the feature downstream**; before it informs pricing, Phase 3 or 5 adds a control
+  comparing the same players' shares in the absent player's *active* games.
+- **13 injury timestamps postdate their own kickoff; 90 rows have no kickoff at all**
+  (low). Found by direct audit, not assumed. Defensive handling accepted —
+  `safe_observed_at()` discards any report timestamp not strictly before kickoff.
+  The 90 are 2020 COVID postponements and the suspended 2022 CIN@BUF game.
+- **`rosters_weekly.status` is population-definition only, never predictive** (low).
+  Correct and important: 0 of 7,674 INA rows have any snap-count row, so it correlates
+  1:1 with the outcome being predicted. Using it as a feature would be leakage wearing a
+  roster's clothing. Narrower than the phase brief's wording; the agent was right to
+  narrow it.
+- **`role_change` rows carry null `season`/`week`** (low). Accepted. RSS items do not map
+  onto a game week without inventing structure the archive cannot support, and the type is
+  `backtestable = false` regardless. The orchestrator owns the contract; the agent correctly declined
+  to build a week-inference heuristic unilaterally. `contracts/signals.md` is updated to
+  record the three `role_change` fields and this grain exception.
+- **Ollama absent** (informational). Degradation verified: rules-only at capped
+  confidence, never raises. Matches the PROJECT.md requirement that the pipeline keep
+  working without a local model.
+
+---
+
+## D-0022 — Phase 3 accepted; leakage verified independently
+
+**Date:** 2026-09-17 · **Phase:** 3 · **Type:** acceptance
+
+Feature table built at `(season, week, player_id)`, 84,649 rows, ~8,000–8,700 per season.
+78/78 tests pass.
+
+**The orchestrator verified the as-of-kickoff property independently**, not from the agent's own
+assertions — an assertion suite written by the author of the windows can share the
+author's blind spot.
+
+1. **Direct reconstruction.** `target_share_L1` was rebuilt from raw `player_stats` by an
+   independent lag and compared row by row: **49,605 of 49,611 exact matches.** The six
+   disagreements were run to ground and are not leakage (D-0025).
+2. **Contamination smell test**, per PROJECT.md's rule that implausibly high importance
+   should be assumed to be leakage until proven otherwise. Correlation of every numeric
+   feature against the *same-week* outcome, top of the list:
+
+   | feature | corr |
+   |---|---|
+   | `target_share_std` | 0.621 |
+   | `wopr_L3` | 0.614 |
+   | `target_share_L3` | 0.603 |
+   | `air_yards_share_L3` | 0.567 |
+   | `snap_share_L1` | 0.340 |
+
+   Nothing above 0.75, and the ordering is Tier-1 opportunity features dominating exactly
+   as `projection-methodology` predicts. **Genuine football signal is diffuse, and this is
+   diffuse.** No leakage smell.
+
+---
+
+## D-0023 — `td_per_rz_touch_L3_dev` added to the contract (P3-F1, medium)
+
+**Date:** 2026-09-17 · **Phase:** 3 · **Type:** override — accepted, contract amended
+
+The agent noticed `contracts/features.md` omitted TD-per-red-zone-touch although both
+`projection-methodology` and its own brief name it explicitly as "the classic trap," built
+it in the same deviation form as its siblings, and reported the gap rather than either
+silently dropping it or silently editing the contract.
+
+**Correct on all three counts.** This was my omission when authoring the contract. Added.
+Touchdown rate on red-zone work regresses hard; a player on a hot conversion streak
+presents as a different player than he is, and carrying the feature in deviation form is
+what lets the model regress it instead of extrapolating it.
+
+---
+
+## D-0024 — Minor contract amendments from Phase 3 (P3-F2…F5)
+
+**Date:** 2026-09-17 · **Phase:** 3 · **Type:** overrides — accepted, contract amended
+
+- **`carry_share_d3`, `air_yards_share_d3`** built beyond the contract's literal table.
+  Accepted — the contract's own prose says every share feature ships with its 1-vs-3-week
+  delta, and the table under-specified it. Table corrected.
+- **`position`, `team`, `opponent_team`** added as context columns. Accepted;
+  `opp_pos_rank_L4` is position-specific and unusable without them. Added to the identity
+  section.
+- **`spread_line` emitted team-relative** (positive = this row's team favored) rather than
+  home-referenced. Accepted and now specified in the contract — the perspective was
+  genuinely unspecified, it is what `implied_team_total` already assumes, and leaving it
+  ambiguous is how a sign error survives to Phase 6.
+- **Season-to-date baseline resets each season.** Accepted and specified. Roles change
+  between seasons far more than within them, so a career baseline would measure the wrong
+  thing.
+
+---
+
+## D-0025 — 86 player-weeks have no feature row (orchestrator finding, low)
+
+**Date:** 2026-09-17 · **Phase:** 3 · **Type:** orchestrator finding — accepted as-is
+
+Found while reconciling the six `target_share_L1` disagreements. The population filter is
+`rosters_weekly.status IN ('ACT','INA')`, so players listed `RES` are excluded — but a
+player can be activated off IR and play in the week the archive still lists him on it.
+Measured: **86 of 61,975 player-weeks (0.14%)** recorded offensive snaps with no feature
+row. Victor Cruz, NYG 2016 week 3, is the worked example.
+
+**Accepted, not fixed.** The exclusion is right *ex ante*, which is the only tense that
+matters: a player on injured reserve is genuinely not expected to play, and that is the
+information available before kickoff. Fixing it using the fact that he did play would be
+leakage — importing the outcome to correct the input.
+
+**The real consequence is semantic and is now in the contract:** `_L1` means "the most
+recent prior row in the population," not "week N−1." When a week is missing the window
+reaches further back. Backward-looking, therefore conservative, never leakage — but not a
+calendar lag, and code assuming otherwise will disagree with the table about once in
+8,000 rows. All six original disagreements were this, and only this.
+
+---
+
+## D-0026 — D-0021 closed: the beneficiary causal control was tractable and it mattered
+
+**Date:** 2026-09-17 · **Phase:** 3 · **Type:** acceptance — open finding closed
+
+Phase 2 estimated beneficiary uplift as a teammate's this-game share against his own
+trailing baseline when a starter sat, which could not separate "the absence caused this"
+from "that player had a good week." Carried forward as D-0021.
+
+**Now replaced with the control:** the beneficiary's mean actual share in the absent
+player's *inactive* team-weeks minus his mean share in that same player's *active*
+team-weeks, over all of history for the pairing. Pairs whose controlled uplift is ≤ 0 are
+dropped outright. Confidence now reflects the control's own sample size rather than how
+often the pair merely co-occurred.
+
+**Measured effect: 417 of 2,159 `carries` pairs (19.3%) had controlled uplift ≤ 0 and were
+dropped; total beneficiary rows fell 11,369 → 9,108 (19.9%).** Verified independently: 0
+rows with non-positive uplift remain; carries 2,299, redzone 3,189, targets 3,620.
+
+That is the false-positive class D-0021 predicted, caught rather than diluted — and a
+fifth of the rows being wrong is a good argument for why the control was worth building
+before any of this reached a price.

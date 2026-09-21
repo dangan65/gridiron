@@ -9,8 +9,11 @@ edit it.
 
 ## Current phase
 
-**Phase 0 — Ground truth and contracts. COMPLETE.** Holding here per the kickoff
-instruction. Phase 1 is not started.
+**Phase 3 — Features. COMPLETE.** Phase 4 is not started.
+
+Phase 0 is committed (`6e6c56b`). Phases 1–3 are complete in the working tree.
+
+Phase 0 is committed (`6e6c56b`). Phases 1 and 2 are complete in the working tree.
 
 ---
 
@@ -18,11 +21,11 @@ instruction. Phase 1 is not started.
 
 | Phase | Name | State | Gate |
 |---|---|---|---|
-| 0 | Ground truth + contracts | **complete** | schemas observed, 4 questions answered with evidence |
-| 1 | Ingest + warehouse | **next** | `make ingest-history` idempotent over 2016–2025 |
-| 2 | Availability model | not started | calibrated `P(active)` + reliability curve |
-| 3 | Features | not started | every column passes the as-of-kickoff test |
-| 4 | Distributional models | not started | `P(X > t)` at arbitrary `t`, all three targets |
+| 0 | Ground truth + contracts | complete (`6e6c56b`) | schemas observed, 4 questions answered with evidence |
+| 1 | Ingest + warehouse | **complete** | `make ingest-history` idempotent over 2016–2025 |
+| 2 | Availability model | **complete** | calibrated `P(active)` + reliability curve |
+| 3 | Features | **complete** | every column passes the as-of-kickoff test |
+| 4 | Distributional models | **next** | `P(X > t)` at arbitrary `t`, all three targets |
 | 5 | **Calibration gate** | not started | reliability + coverage, 8+ seasons walk-forward |
 | 6 | Lines + de-vig + EV | not started | ranked EV table from a pasted week |
 | 7 | Report + weekly loop | not started | `make weekly` idempotent, `reports/week.html` |
@@ -54,6 +57,115 @@ evidence; then the orchestrator authors the three contracts and creates STATUS.m
 structure of `participation.route`, the depth-chart 62.5%/ends-2024 split, the 22.61%
 zero spike, and the 1.245 pooled var/mean ratio. One issue was found in review that the
 agent did not report — see D-0010.
+
+---
+
+## Phase 1 — Definition of Done
+
+| Requirement | State |
+|---|---|
+| `make ingest-history` populates DuckDB 2016–2025 end to end | **done** — 12 views |
+| Re-running produces identical row counts | **done** — verified by the orchestrator, two runs diffed |
+| Empty result raises, never silently empty | **done** — `EmptyResultError` triggered directly |
+| Per-table per-season row counts reported | **done** |
+
+**Verified independently by the orchestrator, not accepted on report:** idempotency (two `make
+ingest-history` runs, counts pulled from DuckDB and diffed — identical, second run 1.5s);
+`EmptyResultError` raised on an undocumented empty and correctly *not* raised for
+`snap_counts` 2012; `CrosswalkError` raised when the crosswalk is sabotaged; dtype casts
+present on the join keys; 33/33 tests pass.
+
+Warehouse row totals, cross-checked against Phase 0's independent measurements:
+
+| view | rows | view | rows |
+|---|---|---|---|
+| `player_stats` | 182,255 | `participation` | 478,989 |
+| `pbp` | 484,254 | `injuries` | 55,556 |
+| `snap_counts` | 253,106 | `schedules` | 2,761 |
+| `rosters_weekly` | 466,283 | `rosters` | 31,005 |
+| `ff_opportunity` | 58,304 | `players` | 24,824 |
+| `depth_charts_historical` | 332,174 | `depth_charts_live` | 554,215 |
+
+Measured crosswalk rate **99.89%**, floor 99.5% (D-0014). Depth charts are split into
+two views that are never joined (D-0004); the historical one has zero 2025 rows by
+design.
+
+**One correction made in review:** `ff_opportunity.week` was not cast despite the module
+docstring claiming every join key was (D-0017).
+
+---
+
+## Phase 2 — Definition of Done
+
+| Requirement | State |
+|---|---|
+| Calibrated `P(active)` per `(season, week, player_id)` | **done** — 84,649 rows |
+| Reliability curve, close to diagonal | **done** — see below; sent back once to get there |
+| Active rate per designation with n and CI | **done** |
+| Beneficiary rows, three work types kept separate | **done** — carries 2,855 / targets 4,507 / redzone 4,007 |
+| Leakage assertions passing | **done** — 0 violations, verified independently |
+| Prior tests still pass | **done** — 54/54 |
+
+**Phase 2 was returned once.** The first submission carried a systematic, directional
+over-prediction of `P(active)` across the 0.2–0.6 band in RB/WR/TE (~6,300 rows, worst
+bin off by 20.8pp) that a pooled-decile view concealed. Root cause was the 2016 boundary
+season's flat prior plus a permanently-null trailing feature for players who had never
+taken a snap. Full account in D-0018 / D-0019.
+
+Calibration after the fix, verified independently by the orchestrator over 2017–2025 on bins with
+n > 300:
+
+| group | max \|predicted − actual\| before | after |
+|---|---|---|
+| QB | 0.320 | **0.028** |
+| RB/WR/TE | 0.208 | **0.115** |
+
+Measured active rate per designation (pooled, 95% CI):
+
+| `report_status` | n | active rate | 95% CI |
+|---|---|---|---|
+| NoReport | 77,163 | 79.09% | [78.80, 79.38] |
+| Questionable | 4,248 | **64.62%** | [63.17, 66.04] |
+| Doubtful | 497 | 1.21% | [0.55, 2.61] |
+| Out | 2,739 | **0.07%** | [0.02, 0.27] |
+
+`Questionable` is calibrated from history, not assigned. `Out` is measured, not assumed
+zero — 2 genuine reversals in 2,739.
+
+**Open residual (D-0020):** RB/WR/TE bin 0.6 under-predicts by ~11.5pp (n=1,469). The
+sign flipped from the original defect, so it now deflates `P(over)` rather than inflating
+it. **Named explicitly in the Phase 5 "where this is weakest" section — not permitted to
+disappear into a pooled number.**
+
+---
+
+## Phase 3 — Definition of Done
+
+| Requirement | State |
+|---|---|
+| Feature table keyed `(season, week, player_id)` | **done** — 84,649 rows, ~8,000–8,700/season |
+| Every column passes the as-of-kickoff test | **done** — verified independently by the orchestrator |
+| Leakage assertion per feature | **done** — 23 new tests |
+| Every contract column built or reported | **done** — 5 reported, all ruled D-0023/D-0024 |
+| Availability features as first-class inputs | **done** |
+| Prior tests still pass | **done** — 78/78 |
+
+**The orchestrator verified leakage independently** rather than relying on the agent's own
+assertions. Two checks: a direct reconstruction of `target_share_L1` from raw
+`player_stats` (**49,605 of 49,611 exact matches**, the six explained by D-0025), and a
+same-week contamination smell test across all 39 numeric features — top correlation
+**0.621**, nothing near suspicious, and Tier-1 opportunity features dominating the
+ordering exactly as `projection-methodology` predicts. Genuine football signal is diffuse;
+this is diffuse.
+
+**D-0021 closed.** The beneficiary causal control was tractable and it mattered: 19.3% of
+`carries` pairs had controlled uplift ≤ 0 and were dropped. Beneficiary rows 11,369 →
+9,108. A fifth of those rows were false positives.
+
+**Known coverage, not bugs:** `ypc_L3_dev` 66–71% null and `td_per_rz_touch_L3_dev` 54–60%
+null (most player-weeks genuinely have no trailing carries or red-zone touches);
+`wind`/`temp` peak at 64.8% null in 2022 (domes plus the documented 46% genuine gap);
+`opp_pos_rank_L4` 15% null in 2016 falling to ~0% by 2024.
 
 ---
 
@@ -101,17 +213,18 @@ Core stack imports clean after the `fastapi`/`uvicorn` removal.
 
 ---
 
-## Carried into Phase 1
+## Carried into Phase 4
 
-- Reuse the `data/raw/nflverse/` cache; do not re-pull 10 seasons of play-by-play.
-- Assert per-season row counts; an empty result raises rather than producing an empty
-  table.
-- Assert the `pfr_player_id` → `gsis_id` crosswalk at ~99.92% and fail loudly on
-  degradation.
-- Cast `injuries.season`/`week` and `ff_opportunity.season` explicitly at view
-  registration.
-- `load_schedules` defaults to `seasons=True` (all seasons), unlike every other loader's
-  `None` (current season only). Pass seasons explicitly.
+- `p_active` is the deliverable, and it must be **calibrated with a reliability curve**,
+  not assigned. `Questionable` is the bucket that carries the information.
+- Build from `report_status`, which is historically complete. Practice trajectory is
+  **not** reconstructible (D-0006) — if built, it is `backtestable = false` and excluded
+  from every backtest claim.
+- Beneficiary rows are emitted per work type: **carries, targets, and red-zone
+  separately**, never collapsed. They go to three different players more often than not.
+- `player_stats` is REG+POST combined; filter `season_type` if regular season only is
+  wanted (D-0016).
+- Depth charts are unavailable as history — role comes from measured usage (D-0004).
 
 ## Open, unresolved
 
