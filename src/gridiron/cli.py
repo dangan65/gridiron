@@ -1,9 +1,10 @@
 """gridiron — typer CLI entry point.
 
 Phase 1 implements ``ingest`` end to end (nflverse + news -> Parquet cache -> DuckDB
-views). Every other command is a stub that fails loud with a clear "not built yet"
-message and a nonzero exit code, so `make <target>` fails clearly rather than with an
-ImportError or, worse, silently doing nothing.
+views). Phase 2 (``signals``), Phase 3 (``features``), and Phase 4 (``train`` /
+``project``) are implemented. Every command past Phase 4 is a stub that fails loud
+with a clear "not built yet" message and a nonzero exit code, so `make <target>` fails
+clearly rather than with an ImportError or, worse, silently doing nothing.
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from gridiron.features import build as features_build
 from gridiron.ingest import news as news_ingest
 from gridiron.ingest import nflverse as nflverse_ingest
 from gridiron.ingest import warehouse as warehouse_mod
+from gridiron.models import distribution as dist_mod
+from gridiron.models import train as train_mod
 from gridiron.paths import DUCKDB_PATH
 from gridiron.signals import build as signals_build
 
@@ -182,8 +185,94 @@ def features(
 
 
 @app.command()
-def train(seasons: str | None = typer.Option(None)) -> None:
-    _stub("train", "Phase 4 (distributional models)")
+def train(
+    season: int | None = typer.Option(None, help="Informational — Phase 4 always trains walk-forward over full history."),
+    seasons: str | None = typer.Option(None, help="Comma-separated seasons, e.g. 2016,2017,2018."),
+) -> None:
+    """Phase 4: fit the two-stage distributional models (LightGBM quantile grid for
+    rushing/receiving yards, negative binomial for receptions) walk-forward over the
+    full warehouse history, then a final production fit saved to models/. Stage one
+    (P(active), P(used | active)) is consumed from Phase 2's signals table via the
+    features table, never rebuilt here."""
+    years = _parse_seasons(season, seasons) if (season is not None or seasons) else None
+    con = warehouse_mod.open_warehouse()
+    try:
+        summary = train_mod.run_training(con, years or [])
+    finally:
+        con.close()
+
+    lo, hi = summary["seasons_trained_on"]
+    typer.echo(f"trained on seasons {lo}-{hi} ({len(summary['feature_names'])} stage-two features)")
+    typer.echo(
+        f"receptions NB dispersion: fitted alpha={summary['receptions_fitted_alpha']:.4f} "
+        f"(measured var/mean on 'used' pop: {summary['receptions_measured_dispersion_used_pop']['ratio']:.3f}, "
+        f"on targets>=3 pop: {summary['receptions_measured_dispersion_targets3']['ratio']:.3f})"
+    )
+    for target, seasons_metrics in _pooled_metrics(summary["walk_forward"]["per_season_metrics"]).items():
+        typer.echo(
+            f"  {target}: pooled MAE model={seasons_metrics['mae_model']:.2f} "
+            f"baseline={seasons_metrics['mae_baseline']:.2f} (n={seasons_metrics['n']})"
+        )
+    typer.echo(f"artifacts written to models/ ({dist_mod.MANIFEST_PATH})")
+    typer.echo("done.")
+
+
+def _pooled_metrics(per_season_metrics: dict) -> dict:
+    """Pools per-season MAE/RMSE into one number per target, weighted by n."""
+    import gridiron.models.distribution as _d
+
+    pooled = {t: {"n": 0, "abs_err_model": 0.0, "abs_err_baseline": 0.0} for t in _d.ALL_TARGETS}
+    for _season, per_target in per_season_metrics.items():
+        for target, m in per_target.items():
+            pooled[target]["n"] += m["n"]
+            pooled[target]["abs_err_model"] += m["mae_model"] * m["n"]
+            pooled[target]["abs_err_baseline"] += m["mae_baseline"] * m["n"]
+    out = {}
+    for target, acc in pooled.items():
+        if acc["n"] == 0:
+            continue
+        out[target] = {
+            "n": acc["n"],
+            "mae_model": acc["abs_err_model"] / acc["n"],
+            "mae_baseline": acc["abs_err_baseline"] / acc["n"],
+        }
+    return out
+
+
+@app.command()
+def project(
+    season: int = typer.Option(..., help="Season, e.g. 2025."),
+    week: int = typer.Option(..., help="Week."),
+    player_id: str = typer.Option(..., help="gsis_id."),
+    target: str = typer.Option(..., help="rushing_yards / receiving_yards / receptions"),
+    threshold: float = typer.Option(..., help="e.g. 45.5"),
+    explain: bool = typer.Option(False, "--explain", help="Print per-feature SHAP attribution too."),
+) -> None:
+    """P(X > threshold) for one player-week, from the trained Phase 4 artifacts.
+    P(X > t) = P(active and used) x P(X > t | used) — the composed contract, queryable
+    at any real threshold, not interpolated from stored quantiles."""
+    con = warehouse_mod.open_warehouse()
+    try:
+        row = con.sql(
+            f"SELECT * FROM features WHERE season = {season} AND week = {week} "
+            f"AND player_id = '{player_id}'"
+        ).pl()
+    finally:
+        con.close()
+
+    if row.height == 0:
+        typer.echo(f"no features row for season={season} week={week} player_id={player_id}", err=True)
+        raise typer.Exit(code=1)
+
+    predictor = dist_mod.Predictor.load()
+    p_over = predictor.predict_over(row, target, threshold)[0]
+    typer.echo(f"P({target} > {threshold}) = {p_over:.4f}")
+
+    if explain:
+        contributions = predictor.explain_row(row, target)
+        typer.echo("top feature attributions (stage-two conditional model):")
+        for c in contributions[:10]:
+            typer.echo(f"  {c['feature']:<24} shap={c['shap_value']:+.3f}  value={c['feature_value']:.3f}")
 
 
 @app.command()

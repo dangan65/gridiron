@@ -94,6 +94,20 @@ sufficient.
 
 `usage_threshold` is recorded on the row because the number is meaningless without it.
 
+**This row is emitted for every player in the availability-eligible population, whether
+or not he turned out to be active.** The original wording — "P(meaningful usage |
+active)" — invited emitting it only for players who played, and that is what happened;
+the result was a column whose missingness was a perfect encoding of the outcome (D-0027).
+
+The conditioning is hypothetical, not a filter: *if* this player is active, this is the
+probability he sees meaningful usage. That is precisely the quantity you need for a
+player who might not play, and it is the only version of the quantity that exists at
+inference time, where whether he plays is exactly what you do not know.
+
+**Rule:** any signal used as a factor in a pre-kickoff price must be emitted for every
+row that price will be computed for. A signal whose *presence* depends on the outcome is
+leakage regardless of what its value says.
+
 ### 3. `beneficiary`
 
 When a starter is out, his work does not transfer as a block. **Carries, targets, and

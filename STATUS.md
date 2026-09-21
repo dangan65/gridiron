@@ -9,9 +9,10 @@ edit it.
 
 ## Current phase
 
-**Phase 3 — Features. COMPLETE.** Phase 4 is not started.
+**Phase 4 — Distributional models. COMPLETE.** Phase 5, the calibration gate, is next.
 
-Phase 0 is committed (`6e6c56b`). Phases 1–3 are complete in the working tree.
+Phases 0–3 are committed (`6e6c56b`, `d12365a`). Phase 4 and the Phase 2 leakage fix are
+complete in the working tree.
 
 Phase 0 is committed (`6e6c56b`). Phases 1 and 2 are complete in the working tree.
 
@@ -25,8 +26,8 @@ Phase 0 is committed (`6e6c56b`). Phases 1 and 2 are complete in the working tre
 | 1 | Ingest + warehouse | **complete** | `make ingest-history` idempotent over 2016–2025 |
 | 2 | Availability model | **complete** | calibrated `P(active)` + reliability curve |
 | 3 | Features | **complete** | every column passes the as-of-kickoff test |
-| 4 | Distributional models | **next** | `P(X > t)` at arbitrary `t`, all three targets |
-| 5 | **Calibration gate** | not started | reliability + coverage, 8+ seasons walk-forward |
+| 4 | Distributional models | **complete** | `P(X > t)` at arbitrary `t`, all three targets |
+| 5 | **Calibration gate** | **next** | reliability + coverage, 8+ seasons walk-forward |
 | 6 | Lines + de-vig + EV | not started | ranked EV table from a pasted week |
 | 7 | Report + weekly loop | not started | `make weekly` idempotent, `reports/week.html` |
 
@@ -169,6 +170,39 @@ null (most player-weeks genuinely have no trailing carries or red-zone touches);
 
 ---
 
+## Phase 4 — Definition of Done
+
+| Requirement | State |
+|---|---|
+| Trained artifacts in `models/`, inference from CLI | **done** — 19 boosters + manifest |
+| `P(X > t)` at arbitrary `t`, all three targets | **done** — verified monotone by the orchestrator across 0.5→199.5 |
+| Feature importances + Tier-1 read | **done** — Tier-1 dominates |
+| Performance vs naive baseline, per season and pooled | **done** — beats it in all 9 seasons, all 3 targets |
+| Prior tests still pass | **done** — 97/97 |
+
+| target | model MAE | baseline MAE | improvement |
+|---|---|---|---|
+| rushing_yards | 5.090 | 5.761 | 11.7% |
+| receiving_yards | 10.533 | 12.352 | 14.7% |
+| receptions | 0.824 | 0.984 | 16.2% |
+
+**Phase 4 was retrained once**, after the orchestrator found in review that `p_used_given_active`'s
+missingness was a perfect encoding of the outcome (D-0027). Phase 2 was reopened and
+fixed; Phase 4 retrained against corrected inputs and the pooled-fill fallback was
+deleted. Effect on a real marginal player: `P(receiving_yards > 9.5)` fell from ≈0.16 to
+**0.054**, a 3.0x correction. Stars were unaffected, which is the right signature.
+
+**Two residuals carried into the Phase 5 gate, both named for the "where this is weakest"
+section:**
+
+- **QB rushing yards at t=19.5 under-predicts by 11–14pp** across deciles 3–6 (D-0032).
+  Invisible until the position split was applied. Material: 359 QB-weeks with ≥3 carries
+  in 2025, 54% going over. `rushing_yards` is split QB vs RB for all Phase 5 reporting.
+- **Receptions at t=1.5 under-predicts by ~7pp** and is established as a stage-two
+  distribution-shape property, not an availability artifact (D-0033).
+
+---
+
 ## What Phase 0 changed about the plan
 
 Three of these invalidate work the original plan assumed was straightforward:
@@ -213,7 +247,7 @@ Core stack imports clean after the `fastapi`/`uvicorn` removal.
 
 ---
 
-## Carried into Phase 4
+## Carried into Phase 5
 
 - `p_active` is the deliverable, and it must be **calibrated with a reliability curve**,
   not assigned. `Questionable` is the bucket that carries the information.

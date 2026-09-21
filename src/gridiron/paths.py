@@ -33,3 +33,8 @@ LINES_UNPARSED_DIR = DATA_DIR / "lines" / "unparsed"
 DERIVED_DIR = DATA_DIR / "derived"
 SIGNALS_DIR = DERIVED_DIR / "signals"
 FEATURES_DIR = DERIVED_DIR / "features"
+
+# Phase 4 — trained artifacts. Flat files directly under models/ (not per-target
+# subdirectories), matching the repo's existing .gitignore pattern (models/*.txt,
+# models/*.json, models/*.pkl, everything except models/.gitkeep).
+MODELS_DIR = PROJECT_ROOT / "models"

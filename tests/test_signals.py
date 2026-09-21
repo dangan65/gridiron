@@ -217,8 +217,41 @@ def test_build_usage_rows_schema_and_bounds(con) -> None:
     assert rows["p_used"].min() >= 0.0
     assert rows["p_used"].max() <= 1.0
     assert rows["usage_threshold"].unique().to_list() == [us.USAGE_THRESHOLD]
-    assert reliability.height > 0
+    # 2026-09-21 fix: full-population scoring, split by position group (D-0019) —
+    # never emitted only for players who turned out active.
+    assert set(reliability.keys()) == {"QB", "RB_WR_TE"}
+    for group in ("QB", "RB_WR_TE"):
+        assert reliability[group].height > 0
     assert measured["n"][0] > 1000
+
+
+def test_usage_rows_emitted_for_the_full_population_not_just_active_players(con) -> None:
+    """The exact bug this revision fixes: p_used_given_active must be non-null
+    whether or not the player turned out to take an offensive snap that week. Joins
+    the emitted rows back to the ground-truth active label and checks both sides."""
+    rows, _, _ = us.build_usage_rows(con, [CACHED_SEASON])
+    lo, hi = CACHED_SEASON, CACHED_SEASON
+    active_labels = av.load_active_labels(con, lo, hi).select(
+        ["gsis_id", "season", "week", "label_offsnap"]
+    ).rename({"gsis_id": "player_id"})
+    joined = rows.join(active_labels, on=["season", "week", "player_id"], how="left").with_columns(
+        pl.col("label_offsnap").fill_null(0)
+    )
+
+    had_snaps = joined.filter(pl.col("label_offsnap") == 1)
+    no_snaps = joined.filter(pl.col("label_offsnap") == 0)
+    assert had_snaps.height > 0
+    assert no_snaps.height > 0
+
+    null_rate_had_snaps = had_snaps["p_used"].null_count() / had_snaps.height
+    null_rate_no_snaps = no_snaps["p_used"].null_count() / no_snaps.height
+    # This is the actual regression pin: before the fix, null_rate_had_snaps was 0.0
+    # and null_rate_no_snaps was 1.0 — a perfect encoding of the outcome. Both must
+    # now be (near-)zero, and the *difference* between them — the thing that encoded
+    # the outcome — must be small.
+    assert null_rate_had_snaps == 0.0
+    assert null_rate_no_snaps == 0.0
+    assert abs(null_rate_had_snaps - null_rate_no_snaps) < 0.01
 
 
 # --------------------------------------------------------------------------------

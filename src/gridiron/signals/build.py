@@ -81,7 +81,8 @@ def build_signals(seasons: list[int], con=None) -> dict:
             },
             "usage_given_active": {
                 "n_rows": usage_rows.height,
-                "reliability": usage_reliability.to_dicts(),
+                # full-population scoring (2026-09-21 fix), split by position group.
+                "reliability": {g: df.to_dicts() for g, df in usage_reliability.items()},
                 "measured_used_rate": usage_measured.to_dicts(),
             },
             "beneficiary": {"n_rows": beneficiary_rows.height},

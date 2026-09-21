@@ -19,12 +19,26 @@ def test_help_lists_all_commands() -> None:
 
 
 def test_unimplemented_phase_commands_fail_loud() -> None:
-    # 'features' (Phase 3) and 'signals' (Phase 2) are implemented and excluded here;
-    # see test_features_requires_season_or_seasons below for its own argument check.
-    for cmd in ("train", "calibrate", "backtest", "ev", "report", "weekly"):
+    # 'features' (Phase 3), 'signals' (Phase 2), and 'train'/'project' (Phase 4) are
+    # implemented and excluded here — see tests/test_models.py for their coverage and
+    # test_features_requires_season_or_seasons below for its own argument check.
+    for cmd in ("calibrate", "backtest", "ev", "report", "weekly"):
         result = runner.invoke(app, [cmd])
         assert result.exit_code == 1
         assert "not implemented yet" in result.output
+
+
+def test_train_help_lists_expected_options() -> None:
+    result = runner.invoke(app, ["train", "--help"])
+    assert result.exit_code == 0
+    assert "--seasons" in result.output
+
+
+def test_project_help_lists_expected_options() -> None:
+    result = runner.invoke(app, ["project", "--help"])
+    assert result.exit_code == 0
+    for opt in ("--season", "--week", "--player-id", "--target", "--threshold"):
+        assert opt in result.output
 
 
 def test_features_requires_season_or_seasons() -> None:

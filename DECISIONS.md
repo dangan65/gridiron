@@ -572,3 +572,198 @@ rows with non-positive uplift remain; carries 2,299, redzone 3,189, targets 3,62
 That is the false-positive class D-0021 predicted, caught rather than diluted — and a
 fifth of the rows being wrong is a good argument for why the control was worth building
 before any of this reached a price.
+
+---
+
+## D-0027 — `p_used_given_active` missingness *was* the label (orchestrator finding, blocker)
+
+**Date:** 2026-09-21 · **Phase:** 2/4 · **Type:** orchestrator finding — Phase 2 reopened
+
+Found in Phase 4 review. The Phase 4 agent reported the null rate as a medium finding
+with the correct recommendation, but sized it by how many nulls had low `p_active`
+rather than by what the nullness *correlated with*. The orchestrator measured that:
+
+| player took an offensive snap | rows | null `p_used_given_active` |
+|---|---|---|
+| no | 20,866 | **20,866 (100%)** |
+| yes | 63,783 | **0 (0%)** |
+
+**The column's missingness was a perfect encoding of the outcome.** Phase 4 had filled
+the nulls with a pooled 0.3482, which masks the channel for the consuming model but does
+not close it — and the fill value was badly wrong: among the 4,888 null rows with
+`p_active >= 0.3`, the marginal players this project claims its edge concentrates in, the
+**realized usage rate is 0.0002**. Assigning 0.348 there inflates stage-1
+`P(active and used)` and therefore `P(over)`. Phantom edge on overs, a third time,
+through a third door.
+
+**What settled it was the inference path, not the backtest.** At inference you do not
+know whether a player will be active — that is what `p_active` is for. A usage signal
+emitted only for players who turned out active cannot be emitted for the week you want to
+price, so every live row would fall through to the constant. Production was broken, not
+just history.
+
+**The orchestrator owns the ambiguity.** `contracts/signals.md` said "P(meaningful usage | active)",
+which does invite emitting it only for active players. The contract is amended in the
+same pass. The agent's original construction was a defensible reading of what was
+written.
+
+---
+
+## D-0028 — Fix accepted; conditional calibration was sound all along
+
+**Date:** 2026-09-21 · **Phase:** 2 · **Type:** acceptance
+
+`usage_given_active` now scores the full availability-eligible population from trailing
+features, with no dependence on whether the player ended up active.
+
+**Verified independently by the orchestrator:**
+
+- Nullness vs outcome: **0.46% / 0.0%**, down from 100%/0%. The 96 residual nulls are
+  exactly the three already-documented schedule anomalies — 2020 wk4 and wk5 (COVID
+  postponements) and 2022 wk17 (the suspended CIN@BUF game) — and are introduced by the
+  Phase 3 feature join, not by the signal.
+- **Conditional calibration, on rows that did play:** max |predicted − actual| **0.072**
+  (QB) and **0.068** (RB/WR/TE) on bins with n > 300. Tight.
+
+**A reasoning point from the agent that the orchestrator accepts and is recording because it will
+otherwise be re-litigated in Phase 5.** The *full-population* `p_used` reliability curve
+looks badly miscalibrated in every low bin — QB bin 0.2 shows predicted 0.260 against
+actual 0.015 across 6,819 rows. That is not a defect. 93.6% of that bin is players who
+never played, whose usage is trivially zero; restricted to the ones who did play, the same
+bin reads 0.240 against a 0.270 prediction. **A conditional probability scored against an
+unconditional outcome must look miscalibrated in the low bins by construction.** The
+composed `P(active) x P(used|active) x P(X > t | used)` is the quantity whose calibration
+matters for pricing, and that is Phase 5's job.
+
+---
+
+## D-0029 — The usage training population had no position filter (agent finding, medium)
+
+**Date:** 2026-09-21 · **Phase:** 2 · **Type:** override — accepted
+
+Found by the agent while rebuilding. The original `usage_given_active` training
+population applied **no position filter** — offensive linemen, fullbacks and some
+special-teams rows were included, 101,310 rows against the correct 63,783 for QB/RB/WR/TE.
+
+**Consequence: the 34.82% pooled `P(used|active)` recorded at the close of Phase 2 was
+contaminated** and should not be cited. Corrected figures, which reconcile exactly:
+
+| quantity | value | 95% CI |
+|---|---|---|
+| `P(active)` pooled | 75.35% | — |
+| `P(used \| active)`, correctly filtered | **55.28%** | [54.90, 55.67] |
+| `P(used)` full population | **41.66%** | [41.33, 41.99] |
+
+`75.35% x 55.28% = 41.65%`.
+
+Worth noting the agent flagged this itself rather than letting the before/after comparison
+look tidier than it was — the 34.82% → 41.66% move had two causes at once, and only one of
+them was the fix it had been asked to make.
+
+---
+
+## D-0030 — Negative result recorded rather than discarded
+
+**Date:** 2026-09-21 · **Phase:** 2 · **Type:** informational
+
+The agent tried adding a `no_trailing` indicator to the usage design matrix, mirroring the
+fix that mattered a great deal in `availability.py`. Measured: QB bin-MAE improved
+0.083 → 0.075, but RB/WR/TE — much the larger group — degraded 0.050 → 0.091, likely
+because the flag is collinear with trailing features already filled to 0.0 on those rows.
+Reverted, and documented as a negative result in the code rather than silently dropped.
+
+Recorded here because a future reader would reasonably expect that fix to transfer between
+the two models, and the fact that it does not is worth more than the code it would have
+taken.
+
+---
+
+## D-0031 — Phase 4 accepted after retrain on corrected stage-1 inputs
+
+**Date:** 2026-09-21 · **Phase:** 4 · **Type:** acceptance
+
+Retrained from scratch against the fixed `signals`/`features` tables; stale artifacts
+deleted, not reused. 97/97 tests pass.
+
+**The pooled 0.3482 fallback is gone**, not merely bypassed — `compute_active_used_prob`
+now multiplies the two factors and lets a null in either propagate, with the two null
+sets now coinciding exactly. Verified by the orchestrator: no reachable fallback path remains in
+`src/` or `tests/`, only a docstring recording why it existed.
+
+**The fix's effect, on a real marginal player.** Ihmir Smith-Marsette, WR, 2024 wk18:
+`p_active = 0.606`, corrected `p_used_given_active = 0.115`. Old composed stage-1 was
+`0.606 x 0.3482 = 0.211`; corrected is `0.606 x 0.115 = 0.070` — a **3.0x
+overstatement**. `P(receiving_yards > 9.5)` falls from ≈0.16 to **0.054**, verified
+independently by the orchestrator through the CLI. Stars barely moved (Jefferson 0.8497 → 0.8491),
+which is exactly right: the defect lived in marginal players, and so does the correction.
+
+Retrained performance, all 9 walk-forward seasons still beating the naive baseline
+individually for every target:
+
+| target | model MAE | baseline MAE | improvement | (before) |
+|---|---|---|---|---|
+| rushing_yards | 5.090 | 5.761 | 11.7% | (11.4%) |
+| receiving_yards | 10.533 | 12.352 | 14.7% | (13.9%) |
+| receptions | 0.824 | 0.984 | 16.2% | (15.4%) |
+
+SHAP rankings and the NB `alpha` are **bit-for-bit identical** to the first run, which is
+the right result and worth stating: stage two is fit on `label_used` from raw
+`player_stats` and never touched the defective signal. An agent reporting movement there
+would have been reporting noise or a mistake.
+
+---
+
+## D-0032 — QB rushing yards is its own calibration slice (agent finding, medium)
+
+**Date:** 2026-09-21 · **Phase:** 4 · **Type:** override — accepted, elevated
+
+**Surfaced only because D-0019's position-split rule was applied to the threshold spot
+check.** In the pooled-position view reported on the first pass, this was invisible.
+
+QB rushing yards at `t = 19.5` is substantially under-predicted:
+
+| decile | predicted | actual | gap | n |
+|---|---|---|---|---|
+| 3 | 0.348 | 0.461 | +11.3pp | 636 |
+| 4 | 0.447 | 0.590 | +14.3pp | 368 |
+| 5 | 0.547 | 0.677 | +13.0pp | 260 |
+| 6 | 0.646 | 0.784 | +13.8pp | 153 |
+
+Roughly 4–5x the RB/WR/TE gap at the same threshold.
+
+**The orchestrator verified the slice is material, not a rounding error.** QB-weeks with ≥3 carries:
+354 (2022) → 359 (2025), with the over-19.5 rate rising 52.3% → 54.0%. Median rushing
+yards for a QB with ≥5 carries is 33.0, p90 is 66.0. Mobile-QB rushing is a staple posted
+market and the population is growing, so this is precisely where a book would offer a line
+and precisely where the model is least honest.
+
+**Ruling: `rushing_yards` is split into QB and RB slices for all Phase 5 calibration
+reporting.** Folding them together hides a 13pp miss inside a population where the other
+group is within 2pp. The direction is the safe one — under-stating `P(over)` — but a
+13–14pp gap on hundreds of rows per decile is not noise, and Phase 5 reports it by name.
+
+**Second time the position-split rule has paid for itself.** It caught the Phase 2
+`P(active)` defect and now this. Pooled views are not accepted as the headline in this
+project.
+
+---
+
+## D-0033 — Low-threshold under-prediction is a stage-two property (agent finding)
+
+**Date:** 2026-09-21 · **Phase:** 4 · **Type:** override — accepted, routed to Phase 5
+
+The mild under-prediction at the lowest threshold per target was re-measured after the
+stage-1 fix, since low thresholds are where stage 1 dominates the composed probability and
+the residual could plausibly have moved either way.
+
+**Receptions at `t = 1.5` barely moved** (decile 4: +7.3pp → +7.0pp), which together with
+`alpha` being bit-identical establishes it as a **stage-two conditional-distribution
+property, not an availability artifact.** Phase 5 should treat it as a question about the
+shape of the receptions NB at low counts, not about the availability signal.
+
+**Rushing at `t = 19.5` genuinely tightened** in the middle deciles (decile 5: +4.8pp →
++2.1pp). The agent noted honestly that this comparison is not perfectly clean — the
+"before" was pooled across positions and the "after" is RB/WR/TE-only — and reported it as
+measured rather than inferring a tidier story. Correct handling.
+
+Both are carried into the Phase 5 "where this is weakest" section by name.
