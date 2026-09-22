@@ -299,7 +299,7 @@ def test_predictor_save_load_roundtrip_and_composition(tmp_path, monkeypatch) ->
     }
     receptions_model = rc.fit_nb_model(X, y_rec, feature_names)
 
-    dist.save_artifacts(yards_models, receptions_model, feature_names, extra_manifest={})
+    dist.save_artifacts(yards_models, receptions_model, feature_names, calibrators={}, extra_manifest={})
     predictor = dist.Predictor.load()
 
     df = pl.DataFrame(
@@ -317,3 +317,59 @@ def test_predictor_save_load_roundtrip_and_composition(tmp_path, monkeypatch) ->
     contributions = predictor.explain_row(df, "rushing_yards")
     assert len(contributions) == len(feature_names)
     assert {"feature", "shap_value", "feature_value"} <= contributions[0].keys()
+
+
+def test_predictor_predict_over_stays_monotone_in_t_with_a_real_calibrator(tmp_path, monkeypatch) -> None:
+    """Pins the exact failure mode Phase 5 warned about: a per-threshold calibrator
+    patch could produce P(X>40) > P(X>30). Here the calibrator is a genuine,
+    non-trivial fitted isotonic map (not identity), applied through the real
+    Predictor.predict_over code path, and checked on a dense threshold grid."""
+    monkeypatch.setattr(dist, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(dist, "MANIFEST_PATH", tmp_path / "manifest.json")
+
+    feature_names = list(ds.NUMERIC_FEATURES) + [f"is_{c}" for c in ds.BOOLEAN_FEATURES] + [
+        f"pos_{p}" for p in ds.POSITIONS
+    ]
+    n = 400
+    rng = np.random.default_rng(7)
+    X = rng.normal(size=(n, len(feature_names)))
+    y_rush = np.clip(rng.normal(40, 20, size=n), 0, None)
+    y_rec = rng.poisson(4.0, size=n)
+
+    yards_models = {
+        "rushing_yards": qm.fit_quantile_models(X, y_rush, feature_names),
+        "receiving_yards": qm.fit_quantile_models(X, y_rush, feature_names),
+    }
+    receptions_model = rc.fit_nb_model(X, y_rec, feature_names)
+
+    # a genuine, non-degenerate isotonic calibrator (deliberately not identity —
+    # under-corrects the low range, over-corrects the high range) applied to every
+    # group this predictor will see in the test rows below.
+    real_calibrator = {
+        "method": "isotonic",
+        "x": [0.0, 0.1, 0.2, 0.4, 0.6, 0.8, 1.0],
+        "y": [0.0, 0.02, 0.05, 0.5, 0.55, 0.92, 1.0],
+    }
+    calibrators = {
+        "rushing_yards": {"QB": real_calibrator, "RB": real_calibrator, "OTHER": real_calibrator},
+        "receiving_yards": {"TE": real_calibrator, "WR": real_calibrator, "RB": real_calibrator, "OTHER": real_calibrator},
+        "receptions": {"TE": real_calibrator, "WR": real_calibrator, "RB": real_calibrator, "OTHER": real_calibrator},
+    }
+
+    dist.save_artifacts(yards_models, receptions_model, feature_names, calibrators=calibrators, extra_manifest={})
+    predictor = dist.Predictor.load()
+
+    for position in ("QB", "RB", "WR", "TE"):
+        df = pl.DataFrame(
+            {f: [0.3] for f in ds.NUMERIC_FEATURES}
+            | {c: [False] for c in ds.BOOLEAN_FEATURES}
+            | {"position": [position], "p_active": [0.95], "p_used_given_active": [0.8]}
+        )
+        for target, t_grid in [
+            ("rushing_yards", np.linspace(-5, 150, 60)),
+            ("receiving_yards", np.linspace(-5, 150, 60)),
+            ("receptions", np.linspace(-1, 12, 60)),
+        ]:
+            p_over = np.array([predictor.predict_over(df, target, float(t))[0] for t in t_grid])
+            assert np.all(np.diff(p_over) <= 1e-9), f"monotonicity broken: target={target} position={position}"
+            assert np.all((p_over >= -1e-9) & (p_over <= 1.0 + 1e-9))

@@ -767,3 +767,247 @@ shape of the receptions NB at low counts, not about the availability signal.
 measured rather than inferring a tidier story. Correct handling.
 
 Both are carried into the Phase 5 "where this is weakest" section by name.
+
+---
+
+## D-0034 — A calibrator had stopped being a function of its input (orchestrator finding, high)
+
+**Date:** 2026-09-22 · **Phase:** 5 · **Type:** orchestrator finding — fixed by the orchestrator directly
+
+Found by the Phase 5 gate after the orchestrator required it to check for degenerate calibrators,
+and reproduced independently by probing every production calibrator with a sweep of raw
+inputs:
+
+| target / group | method | output range | span |
+|---|---|---|---|
+| rushing_yards / QB | isotonic | 0.0023 → 1.0000 | 0.998 |
+| rushing_yards / RB | isotonic | 0.0143 → 0.9286 | 0.914 |
+| **rushing_yards / OTHER** | **platt** | **0.0020 → 0.0023** | **0.0003** |
+| receiving_yards / TE | isotonic | 0.0011 → 0.9185 | 0.917 |
+| (seven others) | | | ~0.90 |
+
+**Mechanism.** The fitted Platt had slope **+0.152** and intercept **−6.19** — a positive
+slope, so the existing monotonicity guard passed it, but parked so deep in the sigmoid's
+saturated tail that `sigmoid(-6.19) = 0.00205` and `sigmoid(-6.04) = 0.00238`. The entire
+input range collapsed onto a 0.0003-wide band. It was not correcting the signal, it was
+replacing it with a constant.
+
+**Why the selection metric could not catch it.** Per-bin MAE *rewards* a constant
+predictor on a group whose base rate is genuinely near zero: predict 0.2% everywhere and
+you are right almost always, because almost nothing happens. The metric cannot
+distinguish "well calibrated" from "has stopped responding to its input." Responsiveness
+needed its own test, and this is a general lesson about calibration metrics, not a quirk
+of this group.
+
+**Consequence had it shipped.** A WR with a real chance of clearing a rushing line would
+have been flattened to the same 0.2% as one with no chance, showing enormous fictional
+edge against a posted under.
+
+**Fix — `is_degenerate` in `src/gridiron/models/calibrate.py`.** A candidate is rejected
+when its output span over the observed input range (p01→p99, so one stray row cannot make
+a collapsed map look responsive) falls below `max(0.01, 0.10 x input_span)`. Applied both
+during fold selection and again on the full-pool refit, since a map can survive selection
+and collapse on refit. **Fallback is identity: a calibrator that destroys the signal is
+strictly worse than no calibrator.**
+
+**Threshold justified, not invented.** Compression is not itself a fault — narrowing an
+overconfident model's range is what calibration is *for*. The fault is compressing until
+no pricing distinction survives, so the test is relative to the input's own range (a
+calibrator may not discard more than 90% of it), with an absolute floor for groups whose
+raw probabilities are already tightly packed.
+
+**Result after retraining — surgical, which is the right signature:**
+
+| group | before | after |
+|---|---|---|
+| `rushing_yards / OTHER` | platt (degenerate) | **identity** |
+| all nine other groups | unchanged | unchanged |
+
+Pinned by three tests, including one carrying the exact production `(a, b)` pair and one
+constructing the near-zero-base-rate pool where Platt saturates and per-bin MAE rewards
+it. 112 tests pass.
+
+---
+
+## D-0035 — "Safe direction" is not a defence in a two-way market (orchestrator ruling)
+
+**Date:** 2026-09-22 · **Phase:** 4/5 · **Type:** design ruling — binding on all reporting
+
+Both the Phase 4 findings and the Phase 5 report described under-prediction as "the safe
+direction — deflates `P(over)`, does not manufacture edge." **Half true, and the false
+half is the one that costs money.**
+
+These are two-way markets and `P(under) = 1 − P(over)`. A model predicting
+`P(over) = 0.448` when the truth is 0.645 is simultaneously predicting `P(under) = 0.552`
+when the truth is 0.355. Against a posted under it shows large apparent edge that is
+entirely fictional, and acting on it loses exactly as fast as phantom edge on overs.
+
+**There is no safe direction in a two-way market — only the side the error is on.**
+
+Binding: no calibration finding in this project is qualified as "conservative" or "safe"
+again. A gap is reported as a gap, with the side it falls on named. The ruling exists
+because "safe direction" reasoning was on track to justify leaving a 20-point gap in
+place.
+
+---
+
+## D-0036 — TE receptions at low thresholds is excluded from pricing, in code
+
+**Date:** 2026-09-22 · **Phase:** 5 · **Type:** ruling — binding on Phase 6
+
+TE receptions at `t = 1.5` remains materially miscalibrated after position-aware
+calibration. Measured raw by the orchestrator, then re-measured post-calibration by Phase 4:
+
+| decile | raw gap | calibrated gap | n |
+|---|---|---|---|
+| 0.2 | −16.2pp | −13.0pp | 1,625 |
+| 0.3 | −17.2pp | −13.5pp | 1,153 |
+| 0.4 | −19.7pp | **−14.0pp** | 979 |
+| 0.5 | −17.8pp | −12.2pp | 817 |
+| 0.6 | −14.7pp | −8.5pp | 808 |
+
+Calibration removed roughly a third of the gap and stalled. WR and RB both sit within a
+few points on the same target; this is specific to TE.
+
+**Ruling: Phase 6 computes no EV for TE receptions below `t = 2.5`, enforced
+programmatically, not as a documentation caveat.**
+
+Three reasons for the strong form.
+
+1. **PROJECT.md's rule applied literally.** "No EV number gets computed on top of an
+   uncalibrated model." A 12–14pp gap across the belly of the distribution is
+   uncalibrated. The rule does not have a clause for "uncalibrated but only a bit."
+2. **Per D-0035, this is not a safe-direction miss.** It under-states `P(over)` by
+   14 points, which over-states `P(under)` by 14 points. On a posted TE receptions under
+   at 1.5, the model would report large edge that does not exist. That is the single most
+   likely way this project loses money in its first live week.
+3. **A caveat in a document gets lost; a guard in code does not.** This project has
+   already produced three defects that survived because the check that would have caught
+   them lived somewhere other than the code path.
+
+**Not tuned away, deliberately.** The Phase 4 agent was told explicitly not to keep
+tuning at it, and declined to ship a more elaborate calibrator without the scrutiny the
+current one received. A calibrator tuned until the backtest looks good is overfitting
+with extra steps. The honest position is that this slice is not priceable yet and is
+excluded until a fix is built and independently verified.
+
+**Hypothesis on file for whoever fixes it**, from the Phase 4 agent and not yet proven:
+one scalar map per position group is fitted across all five receptions thresholds
+(1.5–5.5), so if the same raw probability carries a different true bias depending on
+which threshold produced it, a single map cannot separate the two corrections. TE
+receptions at low thresholds plausibly mixes a blocking-TE-who-catches-one population
+with a receiving-TE population. The suggested remedy — isotonic fitted per threshold, with
+a running max down the threshold axis to preserve monotonicity in `t` — is recorded but
+carries a proof obligation nobody has discharged.
+
+---
+
+## D-0037 — The report asserted a conclusion its own data no longer supported
+
+**Date:** 2026-09-22 · **Phase:** 5 · **Type:** orchestrator finding — fixed by the orchestrator directly
+
+After D-0034's guard was applied and the models retrained, `rushing_yards / OTHER` fell
+back to `identity` and the degenerate-calibrator audit came back **clean** — verified by
+running the gate's own `detect_degenerate_calibrators` against the production manifest: no
+flags.
+
+The regenerated report nonetheless still read:
+
+> One exclusion... carries a **degenerate production calibrator** (none)... **Do not price
+> a WR/TE rushing-yards prop from this model until this is fixed.**
+
+The exclusion paragraph in `findings.py` was **hardcoded**, not derived from the audit
+result. The individual finding below it was properly conditional; the verdict at the top
+was not. The giveaway was the method rendering as "(none)" — the template interpolating an
+empty flag list and carrying on regardless.
+
+**Why this earns an entry rather than a quiet fix.** The report is the artifact a human
+reads to decide what is safe to price. One that confidently states a stale conclusion is
+the same class of defect as a gate that measures a path production does not serve
+(D-0027's sibling): the instrument disagreeing with the thing it measures. Had the flag
+gone the other way — audit dirty, narrative clean — it would have read as a green light
+over a real defect.
+
+**Fix:** the verdict's lead and its exclusion paragraph are now derived from
+`prod_flags`. With flags, it names them and says do not price that combination. Without,
+it reports the audit as clean and explains what the check is for, so the absence of a
+finding is legible as a check that ran rather than a check that was omitted.
+
+The standing caveats (D-0035's no-safe-direction rule, D-0036's coded TE exclusion) are
+now rendered from the rulings rather than narrated ad hoc, so the report and
+`DECISIONS.md` cannot drift apart.
+
+**Rule going forward: a generated report states conclusions computed from its own data.**
+Narrative asserted alongside the data instead of derived from it is a defect, however
+accurate it happens to be on the day it is written.
+
+---
+
+## D-0038 — Phase 5 PASSES, qualified. Phase 6 is unblocked with two binding constraints
+
+**Date:** 2026-09-22 · **Phase:** 5 · **Type:** gate ruling
+
+**Verdict: qualified pass.** The composed probability
+`P(active) x P(used|active) x P(X > t | used)` — the quantity that becomes a price, and
+the thing nothing before this phase had tested as a unit — is honest enough to compute EV
+on, for every target and position except the one excluded below.
+
+**Evidence, all independently verified by the orchestrator rather than accepted on report:**
+
+- **Production wiring: PASSED.** Recomputing raw survival from the real boosters and
+  applying the manifest's declared calibrators reproduces `Predictor.predict_over`
+  exactly, max |diff| = 0.0. The gate measures the path production serves.
+- **Leakage audit: four checks, all clean.** Zero off-by-one mismatches on an independent
+  re-derivation across 84,649 rows; zero `observed_at >= kickoff` violations against each
+  player's own game; the D-0027 nullness regression holding at 0.29%/0.00%; same-week
+  correlation topping at 0.530 against a 0.75 alarm line.
+- **Degenerate-calibrator audit: clean**, zero flags, after D-0034.
+- **Beats the naive baseline** in all 9 walk-forward seasons for all 3 targets.
+
+### Binding constraint 1 — TE receptions below `t = 2.5` is not priced
+
+Enforced in code, per D-0036. A 12–14pp gap is uncalibrated, and PROJECT.md's rule has no
+clause for "uncalibrated but only a bit."
+
+### Binding constraint 2 — the interval-coverage shortfall is the headline weakness
+
+Two-sided coverage against an 80% target:
+
+| target | raw | calibrated |
+|---|---|---|
+| rushing_yards | 77.2% [76.2, 78.2] | **73.0%** [72.1, 74.0] |
+| receiving_yards | 78.1% [77.3, 78.9] | 76.6% [75.8, 77.3] |
+| receptions | 78.2% [77.3, 79.1] | 77.6% [76.7, 78.4] |
+
+**Calibration improved threshold honesty and made interval coverage worse**, most sharply
+on rushing yards. That is a real trade, not an artifact: pushing mid-range probabilities
+up to fix under-prediction narrows the implied p10–p90 band. The intervals are too narrow
+— the model is overconfident about the *range* even where it is well behaved about
+specific thresholds.
+
+This is tolerable for the project's actual job, because a prop is priced at a posted
+threshold and threshold calibration is what governs that number. It is **not** tolerable
+as an unstated fact, because every CI is ~2–7pp short of nominal and anything downstream
+quoting an interval inherits that. **Phase 6 and Phase 7 must not present a p10–p90 band
+as an 80% interval.** Report it as the measured 73–78%, per target.
+
+Also binding, from the same methodology finding: the **naive pooled coverage number
+(~90%) is not a valid test** and is never to be quoted as one. 85–91% of rows have
+`p10 = 0` by construction, which collapses the check into a one-sided test of p90 alone.
+The gate's own first draft made this mistake and caught it; the correction stands as
+project policy.
+
+### What Phase 5 actually found
+
+Four defects, and **all four were in the validation and serving layer rather than in the
+model**: a gate scoring a path production did not serve; a calibrator that had stopped
+being a function of its input; a report asserting a conclusion its own data no longer
+supported; and one genuine model-level miscalibration (TE), which is excluded rather than
+tuned away.
+
+That the adversarial pass found more wrong with the instruments than with the model is
+weak evidence the model is sound, and strong evidence that running this phase as a
+formality would have shipped three broken instruments and a confident green light.
+
+**No market-beating claim is made or implied anywhere.** The line archive is empty. This
+report establishes calibration only.

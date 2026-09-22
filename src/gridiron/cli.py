@@ -13,13 +13,16 @@ import logging
 
 import typer
 
+from gridiron.backtest import calibration as calib_mod
+from gridiron.backtest import findings as findings_mod
+from gridiron.backtest import report as calib_report
 from gridiron.features import build as features_build
 from gridiron.ingest import news as news_ingest
 from gridiron.ingest import nflverse as nflverse_ingest
 from gridiron.ingest import warehouse as warehouse_mod
 from gridiron.models import distribution as dist_mod
 from gridiron.models import train as train_mod
-from gridiron.paths import DUCKDB_PATH
+from gridiron.paths import DUCKDB_PATH, PROJECT_ROOT
 from gridiron.signals import build as signals_build
 
 app = typer.Typer(add_completion=False, help="Gridiron — local NFL player-prop projection engine.")
@@ -213,6 +216,10 @@ def train(
             f"  {target}: pooled MAE model={seasons_metrics['mae_model']:.2f} "
             f"baseline={seasons_metrics['mae_baseline']:.2f} (n={seasons_metrics['n']})"
         )
+    typer.echo("production calibrator selected per (target, position_group) — see calibrate.py:")
+    for target, groups in summary["production_calibrator_diagnostics"].items():
+        for group, diag in groups.items():
+            typer.echo(f"  {target}/{group}: {diag.get('selected')} (n_pool={diag.get('n_pool')})")
     typer.echo(f"artifacts written to models/ ({dist_mod.MANIFEST_PATH})")
     typer.echo("done.")
 
@@ -276,8 +283,34 @@ def project(
 
 
 @app.command()
-def calibrate(seasons: str | None = typer.Option(None), report: str | None = typer.Option(None)) -> None:
-    _stub("calibrate", "Phase 5 (the calibration gate)")
+def calibrate(
+    seasons: str | None = typer.Option(None, help="Informational — Phase 5 always walks forward over full warehouse history."),
+    report: str | None = typer.Option("reports/calibration.html", help="Output path for the HTML report."),
+) -> None:
+    """Phase 5, the calibration gate. Independent season-granular walk-forward over
+    the composed probability P(active) x P(used|active) x P(X>t|used), dense threshold
+    calibration, interval coverage, P(active) calibrated separately, MAE/RMSE vs the
+    naive baseline, segment breakouts, a fresh leakage audit, and a static
+    'where this is weakest' / 'open findings' section. Writes reports/calibration.html
+    (or --report). Nothing downstream (Phase 6) is permitted to run until this passes."""
+    con = warehouse_mod.open_warehouse()
+    try:
+        result = calib_mod.run_full_report(con)
+    finally:
+        con.close()
+
+    verdict_html, findings_html, open_findings_html = findings_mod.build_narrative_sections(result)
+
+    out_path = (PROJECT_ROOT / report) if report and not report.startswith("/") else __import__("pathlib").Path(report or "reports/calibration.html")
+    calib_report.render_html(result, findings_html, open_findings_html, verdict_html, out_path)
+
+    lo, hi = result["seasons_scored"][0], result["seasons_scored"][-1]
+    typer.echo(f"Phase 5 calibration: walk-forward {lo}-{hi} ({len(result['seasons_scored'])} seasons), n={result['n_rows_scored']:,}")
+    for target, t in result["targets"].items():
+        cov = t["interval_coverage_pooled"]
+        typer.echo(f"  {target}: p10-p90 coverage {cov['coverage']:.1%} [{cov['ci_lo_95']:.1%}, {cov['ci_hi_95']:.1%}] (target 80%)")
+    typer.echo(f"report written to {out_path}")
+    typer.echo("done.")
 
 
 @app.command()

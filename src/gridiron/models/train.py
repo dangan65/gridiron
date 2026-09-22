@@ -35,6 +35,7 @@ import numpy as np
 import polars as pl
 
 from gridiron.models import baseline as bl
+from gridiron.models import calibrate as calib
 from gridiron.models import dataset as ds
 from gridiron.models import distribution as dist
 from gridiron.models import explain as explain_mod
@@ -49,7 +50,10 @@ logger = logging.getLogger("gridiron.models.train")
 # (that is Phase 5's job across a dense grid), chosen to bracket where props actually
 # post: modest, median-ish, and deep-tail per target.
 _SPOT_THRESHOLDS = {
-    "rushing_yards": (19.5, 39.5, 59.5, 79.5),
+    # 34.5 added per Phase 5's D-0032 finding (QB rushing gaps reported at both
+    # 19.5 and 34.5) — the calibration pool and reporting must cover the exact
+    # thresholds the finding was measured at, not just a nearby one.
+    "rushing_yards": (19.5, 34.5, 39.5, 59.5, 79.5),
     "receiving_yards": (19.5, 39.5, 59.5, 79.5),
     "receptions": (1.5, 2.5, 3.5, 4.5, 5.5),
 }
@@ -78,15 +82,28 @@ def _fit_target_walk_forward(
 
 
 def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feature_names: list[str]) -> dict:
+    """Walk-forward evaluation **plus** walk-forward-fit position-group calibration of
+    the composed ``P(X > t)``. The calibrator for a given scored season is fit only on
+    the pool of raw (predicted, realized) pairs accumulated from strictly earlier
+    scored seasons — the same discipline as the stage-two models themselves, applied
+    one level up. Both raw and calibrated reliability are reported (D-0033/D-0034); the
+    calibrated curve is the one that matters going forward, the raw curve is what
+    justified building this at all."""
     seasons = sorted(full_df["season"].unique().to_list())
     per_season_metrics: dict[int, dict] = {}
-    pooled_spot_rows: dict[str, list[dict]] = {t: [] for t in dist.ALL_TARGETS}
     pooled_diagnostics: dict[str, list[dict]] = {"receptions": []}
+    calibrator_selection_history: dict[str, dict[str, list[dict]]] = {
+        t: {g: [] for g in calib.calibration_groups_for(t)} for t in dist.ALL_TARGETS
+    }
+    # running pool of prior-scored-seasons' (p_over_raw, label_over) pairs, keyed
+    # (target, position_group) — this is what each season's calibrator is fit on.
+    pool: dict[str, dict[str, list[tuple[float, int]]]] = {
+        t: {g: [] for g in calib.calibration_groups_for(t)} for t in dist.ALL_TARGETS
+    }
+    # every scored row, kept for the final pooled raw-vs-calibrated reliability report
+    all_spot_rows: dict[str, list[dict]] = {t: [] for t in dist.ALL_TARGETS}
 
     full_df = stage1.compute_active_used_prob(full_df)
-    full_df = full_df.with_columns(
-        pl.when(pl.col("position") == "QB").then(pl.lit("QB")).otherwise(pl.lit("RB_WR_TE")).alias("position_group")
-    )
     for target in dist.ALL_TARGETS:
         full_df = bl.add_baseline_predictions(full_df, target)
 
@@ -113,6 +130,17 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
             continue
 
         season_metrics = {}
+        # This season's own new (raw_p, label) pairs, per (target, position_group) —
+        # buffered separately and merged into `pool` only after the ENTIRE season has
+        # been scored (every target, every threshold). Merging mid-season would let a
+        # later threshold's calibrator train on this same season's own earlier-
+        # threshold rows, which is exactly the leakage this design exists to avoid —
+        # "a calibrator fitted on the season it scores is leakage" applies to any part
+        # of that season, not just literally the same threshold.
+        season_new_pool_entries: dict[str, dict[str, list[tuple[float, int]]]] = {
+            t: {g: [] for g in calib.calibration_groups_for(t)} for t in dist.ALL_TARGETS
+        }
+
         for target in dist.ALL_TARGETS:
             result = _fit_target_walk_forward(train_used, test_df, target, feature_names)
             p_active_used = test_df["p_active_used"].to_numpy()
@@ -134,37 +162,85 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
             if result["diagnostics"]:
                 pooled_diagnostics["receptions"].append({"season": test_season, **result["diagnostics"]})
 
-            pos_group = test_df["position_group"].to_numpy()
+            positions = test_df["position"].to_numpy()
+            pos_groups = np.array([calib.position_group_for(target, p) for p in positions])
+
+            # One calibrator per (target, position_group) for this whole season, fit
+            # ONCE on the pool as it stood at the start of the season (strictly prior
+            # seasons only) and reused across every threshold — the calibrator maps
+            # "raw predicted probability" to "calibrated probability" independent of
+            # which threshold produced that raw value, so refitting per-threshold
+            # would be both wasteful and a false degree of freedom.
+            season_calibrators: dict[str, dict] = {}
+            for group in calib.calibration_groups_for(target):
+                group_pool = pool[target][group]
+                if len(group_pool) >= 300:
+                    pool_arr = np.array(group_pool)
+                    calibrator, diag = calib.select_and_fit(pool_arr[:, 0], pool_arr[:, 1])
+                    diag["season_scored"] = test_season
+                    diag["n_pool_at_fit_time"] = len(group_pool)
+                    calibrator_selection_history[target][group].append(diag)
+                else:
+                    calibrator = dict(calib.IDENTITY_CALIBRATOR)
+                season_calibrators[group] = calibrator
+
             for t, surv in result["surv_by_t"].items():
-                p_over = p_active_used * surv
+                p_over_raw = p_active_used * surv
                 label_over = (actual > t).astype(int)
-                for row_p, row_label, row_pg in zip(p_over, label_over, pos_group, strict=True):
-                    pooled_spot_rows[target].append(
-                        {"threshold": t, "p_over": float(row_p), "label_over": int(row_label), "position_group": row_pg}
+
+                p_over_calibrated = np.empty_like(p_over_raw)
+                for group in calib.calibration_groups_for(target):
+                    mask = pos_groups == group
+                    if not mask.any():
+                        continue
+                    p_over_calibrated[mask] = calib.apply_calibrator(season_calibrators[group], p_over_raw[mask])
+
+                for row_p_raw, row_p_cal, row_label, row_pg in zip(
+                    p_over_raw, p_over_calibrated, label_over, pos_groups, strict=True
+                ):
+                    all_spot_rows[target].append(
+                        {
+                            "threshold": t,
+                            "p_over_raw": float(row_p_raw),
+                            "p_over_calibrated": float(row_p_cal),
+                            "label_over": int(row_label),
+                            "position_group": row_pg,
+                        }
                     )
+                    season_new_pool_entries[target][row_pg].append((row_p_raw, row_label))
+
+        # Merge this season's raw rows into the pool now — available to the NEXT
+        # scored season's calibrator, never to this one's.
+        for target in dist.ALL_TARGETS:
+            for group, entries in season_new_pool_entries[target].items():
+                pool[target][group].extend(entries)
 
         per_season_metrics[test_season] = season_metrics
 
-    reliability = _reliability_from_spot_rows(pooled_spot_rows)
+    reliability = _reliability_from_spot_rows(all_spot_rows)
     return {
         "per_season_metrics": per_season_metrics,
         "reliability": reliability,
         "receptions_dispersion_by_season": pooled_diagnostics["receptions"],
+        "calibrator_selection_history": calibrator_selection_history,
+        "_pooled_calibration_pool": pool,  # consumed by run_training to fit the production calibrators
     }
 
 
-def _reliability_from_spot_rows(pooled_spot_rows: dict[str, list[dict]]) -> dict:
+def _reliability_from_spot_rows(all_spot_rows: dict[str, list[dict]]) -> dict:
     """Per D-0019: never a pooled scalar/curve as calibration evidence — split by
-    position group (QB vs RB/WR/TE) at minimum, same discipline Phase 2 already
-    applies to P(active)."""
+    position group. Reports raw AND calibrated side by side per (target,
+    position_group, threshold, decile), bucketed on the RAW predicted probability
+    (deciles must be defined on a fixed axis so raw and calibrated rows land in the
+    same bins and are directly comparable row for row)."""
     out: dict[str, list[dict]] = {}
-    for target, rows in pooled_spot_rows.items():
+    for target, rows in all_spot_rows.items():
         if not rows:
             continue
         df = pl.DataFrame(rows)
         target_rows = []
         for (threshold, pos_group), tdf in df.group_by(["threshold", "position_group"]):
-            tdf = tdf.with_columns((pl.col("p_over") * 10).floor().clip(0, 9).cast(pl.Int32).alias("decile"))
+            tdf = tdf.with_columns((pl.col("p_over_raw") * 10).floor().clip(0, 9).cast(pl.Int32).alias("decile"))
             for decile, g in tdf.group_by("decile"):
                 decile = decile[0] if isinstance(decile, tuple) else decile
                 n = g.height
@@ -176,7 +252,8 @@ def _reliability_from_spot_rows(pooled_spot_rows: dict[str, list[dict]]) -> dict
                         "position_group": pos_group,
                         "decile": int(decile),
                         "n": n,
-                        "predicted_mean": float(g["p_over"].mean()),
+                        "predicted_mean_raw": float(g["p_over_raw"].mean()),
+                        "predicted_mean_calibrated": float(g["p_over_calibrated"].mean()),
                         "actual_rate": k / n,
                         "ci_lo_95": lo_ci,
                         "ci_hi_95": hi_ci,
@@ -216,6 +293,30 @@ def compute_shap_importances(
     return out
 
 
+def fit_production_calibrators(pool: dict[str, dict[str, list[tuple[float, int]]]]) -> tuple[dict, dict]:
+    """The calibrator actually served at inference time: one per (target,
+    position_group), fit on **all** pooled walk-forward out-of-sample pairs (every
+    scored season, 2017-2025) — legitimate for production use because a genuinely
+    future week is, by construction, after every season in this pool; there is no
+    "season this was fit on" to leak from. Selection still uses the chronological
+    tail-slice / per-bin-MAE discipline inside ``calibrate.select_and_fit``."""
+    calibrators: dict[str, dict[str, dict]] = {}
+    diagnostics: dict[str, dict[str, dict]] = {}
+    for target, groups in pool.items():
+        calibrators[target] = {}
+        diagnostics[target] = {}
+        for group, pairs in groups.items():
+            if len(pairs) < 300:
+                calibrators[target][group] = dict(calib.IDENTITY_CALIBRATOR)
+                diagnostics[target][group] = {"selected": "identity", "reason": "pool below min_n", "n_pool": len(pairs)}
+                continue
+            arr = np.array(pairs)
+            cal_fit, diag = calib.select_and_fit(arr[:, 0], arr[:, 1])
+            calibrators[target][group] = cal_fit
+            diagnostics[target][group] = diag
+    return calibrators, diagnostics
+
+
 def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
     lo, hi = ds.full_history_range(con)
 
@@ -230,6 +331,8 @@ def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
     )
 
     wf = run_walk_forward(con, full_df, feature_names)
+    calibration_pool = wf.pop("_pooled_calibration_pool")
+    production_calibrators, production_calibrator_diagnostics = fit_production_calibrators(calibration_pool)
 
     logger.info("fitting production models on full history (%d seasons)", hi - lo + 1)
     full_df_with_stage1 = stage1.compute_active_used_prob(full_df)
@@ -242,6 +345,7 @@ def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
         yards_models,
         receptions_model,
         feature_names,
+        production_calibrators,
         extra_manifest={
             "trained_seasons": [lo, hi],
             "requested_seasons": seasons,
@@ -260,6 +364,8 @@ def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
         ),
         "walk_forward": wf,
         "shap_importances": shap_importances,
+        "production_calibrators": production_calibrators,
+        "production_calibrator_diagnostics": production_calibrator_diagnostics,
     }
 
     # Not part of the served artifact (manifest.json is), but a diagnostics dump for

@@ -9,7 +9,10 @@ edit it.
 
 ## Current phase
 
-**Phase 4 — Distributional models. COMPLETE.** Phase 5, the calibration gate, is next.
+**Phase 5 — The calibration gate. PASSED, qualified.** Phase 6 is unblocked with two
+binding constraints (D-0038).
+
+Phases 0–4 are committed. Phase 5 is complete in the working tree.
 
 Phases 0–3 are committed (`6e6c56b`, `d12365a`). Phase 4 and the Phase 2 leakage fix are
 complete in the working tree.
@@ -27,8 +30,8 @@ Phase 0 is committed (`6e6c56b`). Phases 1 and 2 are complete in the working tre
 | 2 | Availability model | **complete** | calibrated `P(active)` + reliability curve |
 | 3 | Features | **complete** | every column passes the as-of-kickoff test |
 | 4 | Distributional models | **complete** | `P(X > t)` at arbitrary `t`, all three targets |
-| 5 | **Calibration gate** | **next** | reliability + coverage, 8+ seasons walk-forward |
-| 6 | Lines + de-vig + EV | not started | ranked EV table from a pasted week |
+| 5 | **Calibration gate** | **passed (qualified)** | reliability + coverage, 8+ seasons walk-forward |
+| 6 | Lines + de-vig + EV | **next** | ranked EV table from a pasted week |
 | 7 | Report + weekly loop | not started | `make weekly` idempotent, `reports/week.html` |
 
 Phase 5 is a hard gate. Nothing downstream of it runs on an uncalibrated model.
@@ -203,6 +206,40 @@ section:**
 
 ---
 
+## Phase 5 — the gate. PASSED, qualified
+
+`reports/calibration.html` (527 KB, self-contained, opens with no server), 9 walk-forward
+seasons, 112 tests passing.
+
+**Verdict: the composed probability is honest enough to compute EV on**, for every
+target and position except TE receptions below `t=2.5`.
+
+| check | result |
+|---|---|
+| Production wiring | **PASSED** — gate reproduces `Predictor.predict_over` exactly, max \|diff\| = 0.0 |
+| Off-by-one re-derivation | 0 mismatches / 84,649 rows |
+| `observed_at < kickoff` | 0 violations |
+| Nullness-encodes-outcome (D-0027) | 0.29% / 0.00% |
+| Same-week correlation | max 0.530 (alarm at 0.75) |
+| Degenerate calibrators | 0 flags, after D-0034 |
+| vs. naive baseline | beats it in all 9 seasons, all 3 targets |
+
+**Interval coverage — the headline weakness.** Two-sided, against an 80% target:
+rushing 73.0% [72.1, 74.0], receiving 76.6% [75.8, 77.3], receptions 77.6% [76.7, 78.4].
+Calibration improved threshold honesty and made coverage worse. **Phases 6–7 must not
+present a p10–p90 band as an 80% interval** — quote the measured number.
+
+The naive pooled coverage figure (~90%) is not a valid test and is never quoted as one:
+85–91% of rows have `p10 = 0` by construction, collapsing it into a one-sided p90 test.
+
+**Four defects found, all but one in the instruments rather than the model:** a gate
+scoring a path production did not serve; a calibrator that had stopped responding to its
+input (D-0034); a report asserting a conclusion its own data no longer supported
+(D-0037); and TE receptions, the one genuine model miscalibration, excluded in code
+rather than tuned away (D-0036).
+
+---
+
 ## What Phase 0 changed about the plan
 
 Three of these invalidate work the original plan assumed was straightforward:
@@ -247,7 +284,7 @@ Core stack imports clean after the `fastapi`/`uvicorn` removal.
 
 ---
 
-## Carried into Phase 5
+## Carried into Phase 6
 
 - `p_active` is the deliverable, and it must be **calibrated with a reliability curve**,
   not assigned. `Questionable` is the bucket that carries the information.

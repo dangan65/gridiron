@@ -19,6 +19,7 @@ import lightgbm as lgb
 import numpy as np
 import polars as pl
 
+from gridiron.models import calibrate as calib
 from gridiron.models import dataset as ds
 from gridiron.models import explain as explain_mod
 from gridiron.models import quantile as qm
@@ -44,6 +45,7 @@ def save_artifacts(
     yards_models: dict[str, dict[float, "lgb.Booster"]],
     receptions_model: NBReceptionsModel,
     feature_names: list[str],
+    calibrators: dict[str, dict[str, dict]],
     extra_manifest: dict,
 ) -> None:
     MODELS_DIR.mkdir(parents=True, exist_ok=True)
@@ -57,6 +59,9 @@ def save_artifacts(
         "quantile_grid": list(qm.QUANTILE_GRID),
         "receptions_alpha": receptions_model.alpha,
         "yards_targets": list(YARDS_TARGETS),
+        # position-aware post-hoc calibration of the COMPOSED P(X>t) — see
+        # models/calibrate.py. {target: {position_group: calibrator_dict}}.
+        "calibrators": calibrators,
         **extra_manifest,
     }
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, default=str))
@@ -67,6 +72,7 @@ class Predictor:
     yards_boosters: dict[str, dict[float, "lgb.Booster"]]
     receptions_model: NBReceptionsModel
     feature_names: list[str]
+    calibrators: dict[str, dict[str, dict]]
     manifest: dict
 
     @classmethod
@@ -88,10 +94,15 @@ class Predictor:
         rec_booster = lgb.Booster(model_file=str(_receptions_booster_path()))
         receptions_model = NBReceptionsModel(booster=rec_booster, alpha=manifest["receptions_alpha"])
 
+        # Older artifacts (pre-calibration) won't have this key — fall back to
+        # identity everywhere rather than failing to load.
+        calibrators = manifest.get("calibrators", {})
+
         return cls(
             yards_boosters=yards_boosters,
             receptions_model=receptions_model,
             feature_names=feature_names,
+            calibrators=calibrators,
             manifest=manifest,
         )
 
@@ -102,11 +113,16 @@ class Predictor:
         return encoded, X
 
     def predict_over(self, df: pl.DataFrame, target: str, threshold: float) -> np.ndarray:
-        """Vectorized ``P(target > threshold)`` for every row of ``df`` (a
-        ``features``-table-shaped Polars frame — must carry every stage-two feature
-        column plus ``p_active``/``p_used_given_active``). Monotone non-increasing in
-        ``threshold`` by construction (see ``quantile.yards_survival`` /
-        ``NBReceptionsModel.survival``)."""
+        """Vectorized, **calibrated** ``P(target > threshold)`` for every row of
+        ``df`` (a ``features``-table-shaped Polars frame — must carry every stage-two
+        feature column plus ``p_active``/``p_used_given_active``/``position``).
+
+        The raw composed probability (``P(active and used) x P(X > t | used)``) is run
+        through a position-group-specific, walk-forward-fit calibrator (see
+        ``calibrate.py`` — Phase 5 found the raw composed probability miscalibrated by
+        11-20pp for TE and QB). The calibrator is a monotone non-decreasing map, so
+        this stays monotone non-increasing in ``threshold`` by construction; pinned by
+        ``tests/test_calibrate.py`` and ``tests/test_models.py``."""
         if target not in ALL_TARGETS:
             raise ValueError(f"unknown target {target!r} — must be one of {ALL_TARGETS}")
         encoded, X = self._prep(df)
@@ -118,7 +134,21 @@ class Predictor:
             grid = qm.predict_quantile_grid(self.yards_boosters[target], X)
             surv = qm.yards_survival(grid, threshold)
 
-        return p_active_used * surv
+        p_over_raw = p_active_used * surv
+        return self._apply_calibration(encoded, target, p_over_raw)
+
+    def _apply_calibration(self, encoded: pl.DataFrame, target: str, p_over_raw: np.ndarray) -> np.ndarray:
+        target_calibrators = self.calibrators.get(target, {})
+        if not target_calibrators:
+            return p_over_raw
+        positions = encoded["position"].to_numpy()
+        pos_groups = np.array([calib.position_group_for(target, p) for p in positions])
+        out = p_over_raw.copy()
+        for group in np.unique(pos_groups):
+            mask = pos_groups == group
+            cal_dict = target_calibrators.get(group, calib.IDENTITY_CALIBRATOR)
+            out[mask] = calib.apply_calibrator(cal_dict, p_over_raw[mask])
+        return out
 
     def predict_mean(self, df: pl.DataFrame, target: str) -> np.ndarray:
         """E[X] = P(active and used) x E[X | used] — used for point-estimate (MAE)

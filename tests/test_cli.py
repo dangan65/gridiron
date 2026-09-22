@@ -19,10 +19,12 @@ def test_help_lists_all_commands() -> None:
 
 
 def test_unimplemented_phase_commands_fail_loud() -> None:
-    # 'features' (Phase 3), 'signals' (Phase 2), and 'train'/'project' (Phase 4) are
-    # implemented and excluded here — see tests/test_models.py for their coverage and
-    # test_features_requires_season_or_seasons below for its own argument check.
-    for cmd in ("calibrate", "backtest", "ev", "report", "weekly"):
+    # 'features' (Phase 3), 'signals' (Phase 2), 'train'/'project' (Phase 4), and
+    # 'calibrate' (Phase 5) are implemented and excluded here — see tests/test_models.py
+    # for their coverage. 'calibrate' is not smoke-tested via CliRunner.invoke() here
+    # because a real invocation walks forward over the full warehouse history and fits
+    # ~170 LightGBM boosters (same reason 'train' isn't invoked here either).
+    for cmd in ("backtest", "ev", "report", "weekly"):
         result = runner.invoke(app, [cmd])
         assert result.exit_code == 1
         assert "not implemented yet" in result.output
