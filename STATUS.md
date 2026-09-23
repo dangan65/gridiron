@@ -10,17 +10,23 @@ edit it.
 ## Current phase
 
 **Live projection work, outside the original phase plan.** Phases 0-5 are built; the
-scope changed on 2026-09-22 (below) and Phases 6-7 as specified are cancelled.
+scope changed on 2026-09-22 and Phases 6-7 as specified are cancelled (no posted lines,
+no EV — a projections report replaces the EV board).
 
-**The calibration gate is STALE and its verdict does not describe the current models.**
-`reports/calibration.html` was generated 2026-09-22 14:57; `models/manifest.json` was
-rebuilt 18:02, after four fixes (D-0039, D-0040, D-0043) changed features and signals.
-Phase 5's "passed, qualified" ruling (D-0038) stands as a record of what was true then,
-**not as a current claim**. No probability this model emits should be described as
-validated until the gate is re-run.
+**The gate has been re-run and is current.** `reports/calibration.html` (2026-09-23
+14:40) postdates `models/manifest.json` (2026-09-22 18:02), so its verdict describes the
+models actually in use. Qualified pass over **10 walk-forward seasons (2017-2026)**:
+production wiring reproduces `Predictor.predict_over` exactly (max |diff| = 0.0), the
+degenerate-calibrator audit is clean, and every leakage check passes.
 
-Committed through `b4e117b` (Phase 5). Everything after it — four bug fixes and their
-tests — is uncommitted in the working tree.
+**Binding caveats unchanged:** TE receptions below `t=2.5` is excluded from pricing in
+code (D-0036); two-sided interval coverage is **74.4% / 75.4% / 77.5%** against an 80%
+target, so a p10-p90 band must never be presented as an 80% interval.
+
+**Next real step is Friday.** Week-3 injury designations have not published, so every
+player reads `NoReport` and the beneficiary forward trigger (D-0043) sits idle. Current
+projections are the everyone-healthy case. Re-ingesting after the Friday report lands
+will be the first projection this system produces with its highest-value signal present.
 
 ---
 
@@ -33,7 +39,7 @@ tests — is uncommitted in the working tree.
 | 2 | Availability model | **complete** | calibrated `P(active)` + reliability curve |
 | 3 | Features | **complete** | every column passes the as-of-kickoff test |
 | 4 | Distributional models | **complete** | `P(X > t)` at arbitrary `t`, all three targets |
-| 5 | **Calibration gate** | **passed, now STALE** | must re-run: features changed after the verdict |
+| 5 | **Calibration gate** | **passed (qualified), current** | re-run 2026-09-23 on live-fix models; 10 seasons |
 | 6 | ~~Lines + de-vig + EV~~ | **cancelled** | user does not want posted lines or EV (2026-09-22) |
 | 7 | Weekly projection report | **reshaped, not started** | projections board, no EV — replaces the cancelled EV board |
 

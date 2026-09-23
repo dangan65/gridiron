@@ -1204,3 +1204,63 @@ unplayed. 26 signals tests pass.
 pairs, so his absence routes to nobody. That is the correct output when there is no
 evidence, but it means the signal is weakest exactly for a season-ending injury to a
 durable starter — the case where the workload shift is largest.
+
+---
+
+## D-0044 — The row-skeleton bug is now guarded by a test, not a memory
+
+**Date:** 2026-09-23 · **Phase:** live · **Type:** design ruling
+
+D-0039 was found by hand and fixed in three modules. A hand-found bug fixed by hand comes
+back. `tests/test_live_projection.py` converts the audit into a standing guard:
+
+| test | what it catches |
+|---|---|
+| `test_features_exist_for_an_unplayed_week` | the table has no rows at all for the week we want to predict |
+| `test_no_feature_null_spikes_on_an_unplayed_week` | any feature populated when played, null when not — the D-0039 signature |
+| `test_p_active_is_not_collapsed_on_an_unplayed_week` | the exact symptom: median `p_active` at 0.10 instead of ~0.95 |
+| `test_projection_magnitudes_are_sane_on_an_unplayed_week` | end-to-end through the real `Predictor`; top receiver under 40 yards fails |
+
+**The guard was verified to fail, not just to pass.** A test that has never failed proves
+nothing. The bug was reproduced in a scratch database — trailing features nulled and
+`p_active` forced to 0.10 for the unplayed week — and both detectors fired: a 100% null
+spike, and the collapsed median. Only then was it trusted.
+
+`wind` and `temp` are exempt and named as such: weather comes from play-by-play, this
+project has no forecast source by design, and we genuinely do not know Sunday's wind on
+Tuesday. Exempting them by name rather than loosening the threshold keeps the guard sharp
+for everything else.
+
+The tests skip loudly when the warehouse has no unplayed week, so they are honest
+out-of-season rather than silently vacuous.
+
+---
+
+## D-0045 — `live-projection` skill added
+
+**Date:** 2026-09-23 · **Phase:** live · **Type:** design ruling
+
+The four existing skills — `nflverse-ingest`, `injury-signal-parsing`,
+`projection-methodology`, `backtest-protocol` — cover acquiring data, parsing signals,
+what drives a projection, and how to validate one. **None covers inference**, which is
+where every defect of the last two days lived.
+
+`skills/live-projection/SKILL.md` records the three rules that were learned
+expensively:
+
+1. **Rows from what is knowable, values from what happened.** Build on `rosters_weekly` or
+   `schedules`, `LEFT JOIN` the post-game table. Includes the null-filling semantics and
+   why the upcoming week's own null is harmless.
+2. **Check the tense of every trigger.** A signal keyed on something published after the
+   event cannot fire for the week you want. Move the trigger forward, never the
+   magnitudes, and confine the forward path to unplayed weeks.
+3. **A feature can change meaning between fit and serve** — `wind_is_missing` is "dome" in
+   training and "not played yet" at inference (D-0041, still open).
+
+It also carries the three checks to run before calling a projection usable, what is
+legitimately unknowable and must not be imputed, and the fact that a projection built
+before Friday has no availability signal at all.
+
+**Why a skill rather than a comment:** agents read skills before working. These lessons
+are invisible in the code they would otherwise touch — the wrong version of every one of
+them looks completely ordinary.
