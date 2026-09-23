@@ -236,20 +236,55 @@ def safe_observed_at(
 def load_trailing_snap_share(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
     """Trailing L3 offense-snap-share, shifted so week N never sees its own value —
     the leakage rule enforced in the feature build itself, not left to convention."""
+    # The row skeleton is the *roster* population, not snap_counts, and this is the
+    # whole point. snap_counts only has a row for a game that has been played, so a
+    # frame built from it alone silently omits every unplayed week — including the
+    # upcoming one. On history that is invisible, because history always has the row.
+    # Projecting a future week, every player fell out of this frame, got a null
+    # trailing snap share, and was scored by the model as someone with no history:
+    # Justin Jefferson came back at p_active = 0.10 for 2026 week 3.
+    #
+    # This is the same failure family as D-0027 — a pipeline that works only because
+    # the outcome happens to be present — so the fix is the same in spirit: build the
+    # rows from what is knowable before kickoff, and let the values be missing.
+    # offense_pct stays NULL for an unplayed week; the shift+rolling mean below then
+    # computes week N's trailing value from weeks < N, which is exactly what it should
+    # have been doing all along.
     q = f"""
         WITH xwalk AS (SELECT gsis_id, pfr_id FROM players WHERE pfr_id IS NOT NULL),
-        weekly AS (
+        pop AS (
+            SELECT DISTINCT r.gsis_id, r.season, r.week
+            FROM rosters_weekly r
+            WHERE r.season BETWEEN {lo} AND {hi}
+              AND r.gsis_id IS NOT NULL
+        ),
+        played AS (
             SELECT x.gsis_id, s.season, s.week, s.offense_pct
             FROM snap_counts s
             JOIN xwalk x ON x.pfr_id = s.pfr_player_id
             WHERE s.season BETWEEN {lo} AND {hi}
         )
-        SELECT * FROM weekly
+        SELECT pop.gsis_id, pop.season, pop.week, played.offense_pct
+        FROM pop
+        LEFT JOIN played
+          ON played.gsis_id = pop.gsis_id
+         AND played.season  = pop.season
+         AND played.week    = pop.week
     """
     weekly = con.sql(q).pl().sort(["gsis_id", "season", "week"])
     # game_order gives one strictly increasing chronological key per player across
     # season boundaries (week is 1-22, well under 100).
     weekly = weekly.with_columns((pl.col("season") * 100 + pl.col("week")).alias("game_order"))
+    # A rostered player with no snap_counts row for a week that has been played took
+    # zero offensive snaps, so his snap share that week is 0.0, not unknown. Leaving it
+    # null would let the rolling mean skip it and report a player who has missed two of
+    # his last three games at his played-games average — overstating exactly the role
+    # the availability model is trying to judge.
+    #
+    # The upcoming week is also null here, and also filled with 0.0, which is harmless:
+    # `shift(1)` means a week's own value never enters its own trailing window, and the
+    # real value overwrites this one at the next ingest, before it is ever read.
+    weekly = weekly.with_columns(pl.col("offense_pct").fill_null(0.0))
     weekly = weekly.with_columns(
         pl.col("offense_pct")
         .shift(1)

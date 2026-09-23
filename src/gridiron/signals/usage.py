@@ -110,24 +110,51 @@ def load_full_population_touches(con: duckdb.DuckDBPyConnection, lo: int, hi: in
 def load_trailing_usage_shares(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
     """Trailing L3 target_share (native) + carry_share (derived) + snap_share
     (offense_pct), each shifted so week N never includes itself."""
+    # Both frames below take their *rows* from the roster population and their *values*
+    # from the post-game tables, never the other way round. See D-0039: a frame built
+    # directly on player_stats or snap_counts has no row at all for a week that has not
+    # been played, so every player silently vanished from it when projecting an upcoming
+    # week and was scored as having no usage history. It is invisible on history, where
+    # the row is always present, and total the moment you project a real Sunday.
+    pop_sql = f"""
+        SELECT DISTINCT gsis_id, season, week
+        FROM rosters_weekly
+        WHERE season BETWEEN {lo} AND {hi} AND gsis_id IS NOT NULL
+    """
+
     q = f"""
-        SELECT player_id AS gsis_id, season, week,
-               COALESCE(target_share, 0.0) AS target_share,
-               CASE WHEN team_carries > 0 THEN carries * 1.0 / team_carries ELSE 0.0 END AS carry_share
-        FROM (
-            SELECT ps.*, SUM(carries) OVER (PARTITION BY season, week, team) AS team_carries
-            FROM player_stats ps
-            WHERE season_type = 'REG' AND season BETWEEN {lo} AND {hi}
+        WITH pop AS ({pop_sql}),
+        stats AS (
+            SELECT player_id AS gsis_id, season, week,
+                   COALESCE(target_share, 0.0) AS target_share,
+                   CASE WHEN team_carries > 0 THEN carries * 1.0 / team_carries ELSE 0.0 END AS carry_share
+            FROM (
+                SELECT ps.*, SUM(carries) OVER (PARTITION BY season, week, team) AS team_carries
+                FROM player_stats ps
+                WHERE season_type = 'REG' AND season BETWEEN {lo} AND {hi}
+            )
         )
+        SELECT pop.gsis_id, pop.season, pop.week,
+               COALESCE(stats.target_share, 0.0) AS target_share,
+               COALESCE(stats.carry_share, 0.0)  AS carry_share
+        FROM pop
+        LEFT JOIN stats USING (gsis_id, season, week)
     """
     shares = con.sql(q).pl().sort(["gsis_id", "season", "week"])
 
     xwalk_q = f"""
-        SELECT x.gsis_id, s.season, s.week, s.offense_pct
-        FROM snap_counts s
-        JOIN (SELECT gsis_id, pfr_id FROM players WHERE pfr_id IS NOT NULL) x
-          ON x.pfr_id = s.pfr_player_id
-        WHERE s.season BETWEEN {lo} AND {hi}
+        WITH pop AS ({pop_sql}),
+        played AS (
+            SELECT x.gsis_id, s.season, s.week, s.offense_pct
+            FROM snap_counts s
+            JOIN (SELECT gsis_id, pfr_id FROM players WHERE pfr_id IS NOT NULL) x
+              ON x.pfr_id = s.pfr_player_id
+            WHERE s.season BETWEEN {lo} AND {hi}
+        )
+        SELECT pop.gsis_id, pop.season, pop.week,
+               COALESCE(played.offense_pct, 0.0) AS offense_pct
+        FROM pop
+        LEFT JOIN played USING (gsis_id, season, week)
     """
     snaps = con.sql(xwalk_q).pl().sort(["gsis_id", "season", "week"])
 

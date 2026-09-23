@@ -55,6 +55,30 @@ Operationally that means:
 Every feature carries a leakage assertion test in Phase 3. A feature without a passing
 assertion does not enter the table.
 
+### The row-skeleton rule (D-0039) — as binding as the as-of-kickoff rule
+
+**A frame's rows come from what is knowable before kickoff; only its values come from
+post-game tables.** In practice: build on the roster population (`rosters_weekly`) or the
+schedule, and `LEFT JOIN` `player_stats` / `snap_counts` / `pbp` onto it. Never the
+reverse.
+
+A frame built directly on a post-game table has **no row at all** for a week that has not
+been played. Every player silently drops out, takes a null trailing value, and is scored
+as someone with no history. Measured consequence when this was live: Justin Jefferson
+projected at 0.8 receiving yards for 2026 week 3, with `p_active` at 0.10 across all 501
+players.
+
+**A backtest cannot detect this.** It catches a feature whose *values* depend on the
+outcome (D-0027); it cannot catch one whose *rows* do, because every historical row has
+already been played. It is invisible in every metric until the model is pointed at a real
+upcoming week.
+
+Three modules had it (`availability.load_trailing_snap_share`,
+`usage.load_trailing_usage_shares` twice, `environment._OPP_RANK_SQL`);
+`opportunity.py` was correct from the start. The standing check is empirical: **compare
+every feature's null rate on an unplayed week against the last played week.** A null
+spike is the signature.
+
 ---
 
 ## Family 1 — Opportunity (highest priority)

@@ -1011,3 +1011,196 @@ formality would have shipped three broken instruments and a confident green ligh
 
 **No market-beating claim is made or implied anywhere.** The line archive is empty. This
 report establishes calibration only.
+
+---
+
+## D-0039 — The pipeline could not project an unplayed week (orchestrator finding, blocker)
+
+**Date:** 2026-09-22 · **Phase:** 2/live · **Type:** orchestrator finding — fixed by the orchestrator directly
+
+Found on the first attempt to project a real upcoming week (2026 week 3) rather than a
+historical one. **Everything validated cleanly for five phases and none of it would have
+worked on a Sunday.**
+
+**Symptom.** Week 3 projections put Justin Jefferson at 0.8 receiving yards and Jahmyr
+Gibbs at 0.4 rushing yards. Player *ordering* was correct — St. Brown, Jefferson, Lamb,
+Gibbs, Henry, Taylor at the top — so the model knew exactly who the good players were and
+priced them all at nearly zero. `p_active` was ~0.10 for all 501 players against ~0.98 in
+weeks 1–2 of the same season.
+
+**Cause.** `load_trailing_snap_share` built its row skeleton from `snap_counts`, which
+only has a row for a game that has *been played*. For an unplayed week every player
+simply fell out of the frame, took a null trailing snap share, and was scored by the
+availability model as someone with no history at all.
+
+**Why five phases of validation missed it.** Every backtest row is a played game, so the
+row is always present. The defect is invisible in any test that scores history and
+appears the instant you score a future week. This is the same failure family as D-0027 —
+a pipeline that works because the outcome happens to be there — and it is the most
+consequential instance of it, because it made the tool useless for its actual purpose
+while every historical metric stayed healthy.
+
+**Fix.** The row skeleton is now the roster population (`rosters_weekly`) left-joined to
+`snap_counts`, so an unplayed week keeps its row and merely has no value yet. The
+existing `shift(1)` then computes week N's trailing value from weeks < N, which is what
+it should always have been doing.
+
+**A semantic decision the fix forces.** A rostered player with no snap row for a week
+that *has* been played took zero offensive snaps — his share is 0.0, not unknown. Nulls
+are therefore filled with 0.0. Leaving them null would let the rolling mean skip them and
+report a player who has missed two of his last three games at his played-games average,
+overstating the very role the availability model exists to judge.
+
+**This changes historical numbers, and that is correct, not collateral damage.** Pooled
+`p_active` for 2026 weeks 1–2 moved 0.979 → 0.890 and 0.987 → 0.915. The new value is the
+honest one. Models are retrained and the Phase 5 gate must be re-run; Phase 2's published
+calibration figures are superseded by whatever the re-run measures.
+
+**Result:** 2026 week 3 now scores `p_active` at 0.948 median with
+`p_active_source = 'roster'` for all 501 players, against 0.102 and `'prior'` before.
+
+**Standing lesson, worth more than the fix:** a backtest cannot detect a feature whose
+*rows* depend on the outcome, only one whose *values* do. Any frame assembled from a
+table that exists only post-game needs an explicit test that it still produces rows for
+an unplayed week.
+
+---
+
+## D-0040 — Audit: every module checked for the D-0039 row-skeleton bug
+
+**Date:** 2026-09-22 · **Phase:** live · **Type:** the orchestrator audit
+
+After D-0039 turned up in two modules, every frame in the codebase built on a post-game
+table was audited — structurally (16 `FROM player_stats` / `snap_counts` / `pbp` sites)
+and empirically (every numeric feature's null rate and median on the unplayed week versus
+the last played week, same players).
+
+The empirical test is the one that generalizes and is worth keeping: **a feature whose
+rows depend on the outcome shows up as a null spike on the unplayed week and is invisible
+in every historical metric.**
+
+| module | verdict |
+|---|---|
+| `signals/availability.py` — `load_trailing_snap_share` | **was broken**, fixed (D-0039) |
+| `signals/usage.py` — `load_trailing_usage_shares` | **was broken in two places**, fixed (D-0039) |
+| `features/environment.py` — `_OPP_RANK_SQL` | **was broken**, fixed here |
+| `features/opportunity.py` | **clean** — already `FROM population LEFT JOIN ...` |
+| `signals/beneficiary.py` | not this bug; a separate live gap, below |
+| `availability.load_active_labels`, `usage.load_full_population_touches` | **correct as-is** — training labels, post-game by definition, never features |
+
+**`features/environment.py`:** `pts_allowed` was built from `player_stats`, so a defense
+had a row only for a week it had already played, and the trailing window had nothing to
+attach to — `opp_pos_rank_L4` came back **100% null** for week 3. The skeleton is now the
+schedule, which is known months ahead, left-joined to points allowed, which is not. Bye
+weeks still correctly produce no row, because a team with no game has no schedule row.
+Now 0% null, median rank 16.0.
+
+**`features/opportunity.py` was right all along**, built `FROM population p LEFT JOIN`
+every post-game table. Worth recording: the module carrying all the Tier-1 features had
+the correct pattern from the start, while three others did not — so this was never a
+project-wide misunderstanding, just an inconsistency nobody could see without projecting
+a real future week.
+
+**Weather (`wind`, `temp`) is 100% null on the unplayed week and that is correct, not a
+bug.** Historical weather comes from play-by-play, and there is no forecast source by
+design (Phase 1, deliberately). We genuinely do not know Sunday's wind on Tuesday, and
+`wind_is_missing` (D-0007) is exactly the mandatory companion for it. **But see D-0041:**
+its *meaning* shifts at inference, which is a real problem and is recorded separately.
+
+---
+
+## D-0041 — `wind_is_missing` means something different at inference than in training
+
+**Date:** 2026-09-22 · **Phase:** live · **Type:** orchestrator finding, medium — open
+
+In training, `wind_is_missing = True` overwhelmingly means **indoor**: Phase 0 measured
+that of 103 games missing wind in 2024, 98 were domes or closed roofs. The model has
+therefore learned that flag as approximately "dome, no weather effect."
+
+At inference on an upcoming week it is `True` for **every** game, indoor and outdoor
+alike, because no game has been played and weather comes from play-by-play. The feature
+silently changes meaning between fit and serve — textbook train/serve skew.
+
+The damage is bounded: `roof` and `is_indoor` come from `schedules` and *are* available
+for a future game, so the model can still distinguish a dome from an open stadium through
+those. But any weight the model placed on `wind_is_missing` itself is being applied
+wrongly to every outdoor game we project.
+
+**Not fixed. Options, for a later ruling:** drop `wind_is_missing` in favour of `roof`
+alone, which carries the honest information and does not shift meaning; or add a
+`weather_unknown` flag distinct from `wind_is_missing` so the two states are separable;
+or accept it, given environment features are weighted low by design. Recorded now because
+it is precisely the class of thing that is invisible until someone asks why an outdoor
+game in a gale looks like a dome.
+
+---
+
+## D-0042 — Beneficiary signals cannot fire for an upcoming week
+
+**Date:** 2026-09-22 · **Phase:** live · **Type:** orchestrator finding, medium — open
+
+`beneficiary.py` triggers on `rosters_weekly.status == 'INA'` — the confirmed inactive
+list, published about 90 minutes before kickoff. For an upcoming week nobody is INA yet,
+so **zero beneficiary rows exist for 2026 week 3** (57 and 83 for the played weeks 1–2).
+
+This is not the D-0039 row-skeleton bug. The historical archive is built correctly and the
+module is explicit that `INA` is a historical label. But it means a signal PLAN.md
+singled out as important — "carries, targets, and red-zone work go to three different
+players more often than not" — contributes **nothing** to a live projection. If a starting
+back is ruled Out on Friday, his work is not routed to anyone.
+
+**The fix is small and the pieces already exist:** the uplift magnitudes are already
+learned from history; only the *trigger* is retrospective. At inference it should fire on
+`report_status == 'Out'` (and arguably `Doubtful`, at its measured 1.21% active rate),
+which is available on the Friday report and is genuinely pre-kickoff. The historical
+archive keeps using `INA` so the estimates stay ground-truth.
+
+Deferred rather than done, because it changes signal semantics and deserves its own pass
+with the same scrutiny the rest of this has had.
+
+---
+
+## D-0043 — Beneficiary trigger now fires on the injury report for unplayed weeks
+
+**Date:** 2026-09-22 · **Phase:** live · **Type:** fix for D-0042
+
+`beneficiary.py` triggered only on `rosters_weekly.status == 'INA'` — the confirmed
+inactive list, published ~90 minutes before kickoff — so it produced **zero rows for an
+upcoming week** and contributed nothing to a live projection.
+
+**What the architecture allowed, and what it did not.** Candidate *discovery* compares a
+teammate's realized share against his trailing baseline, so it is inherently
+retrospective and stays that way. But `_control_uplift_and_confidence` already learns a
+reusable table of `(absent, beneficiary, work_type) → uplift` from real absences, and
+that is exactly what an upcoming week needs. **Only the trigger had to move forward; no
+magnitude is invented.**
+
+`forward_absent_events` fires on `report_status IN ('Out', 'Doubtful')`, available on the
+Friday report. Treating those as absences is a measurement, not an assumption — Phase 2
+measured **Out at 0.07% active and Doubtful at 1.21%**. **`Questionable` is excluded**:
+at 64.6% active it is not an absence, and reassigning a starter's workload on a coin flip
+would be worse than reassigning none.
+
+**Confined to unplayed weeks, and this mattered.** The first version applied the forward
+trigger everywhere and inflated the archive **9,264 → 25,275 rows**, because for a played
+week it emitted every historically-learned pair regardless of whether that beneficiary
+actually got the work. History must record what happened; the learned expectation is only
+correct where no outcome exists. `_unplayed_weeks` (scheduled weeks with no snap-count
+data) now gates it, and the archive is back to exactly 9,264 — unchanged, so no earlier
+validation is invalidated.
+
+Also fixed: the `absent_team` lookup filtered on `status = 'INA'`, which would have left
+every forward row with a null team and therefore no kickoff. It only ever needed to answer
+which team the player was on.
+
+**Verified synthetically, not asserted.** The path **cannot** be exercised against real
+data yet — 2026 week 3 still has no injury report published, so it correctly emits zero
+rows today and will activate when the Friday report lands. Four tests pin the behaviour
+instead: Out and Doubtful fire, Questionable does not, a reported-Out player with no
+trailing role produces nothing, and no week carrying snap data is ever classified
+unplayed. 26 signals tests pass.
+
+**Honest limitation:** a player who has never previously missed a game has no learned
+pairs, so his absence routes to nobody. That is the correct output when there is no
+evidence, but it means the signal is weakest exactly for a season-ending injury to a
+durable starter — the case where the workload shift is largest.

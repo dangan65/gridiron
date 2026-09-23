@@ -71,6 +71,11 @@ from gridiron.signals.schema import finalize, signal_id
 
 _MIN_TRAILING_ROLE = 0.12  # trailing carry-or-target share to count as "a starter"
 _MIN_UPLIFT = 0.03  # minimum share-point increase to count as a beneficiary
+# Injury-report designations treated as an absence for the forward-looking trigger.
+# Measured active rates (Phase 2, pooled 2016-2025): Out 0.07%, Doubtful 1.21%.
+# Questionable (64.6% active) is excluded — see forward_absent_events.
+_ABSENCE_DESIGNATIONS = ("Out", "Doubtful")
+
 _CONFIDENCE_FLOOR = 0.2
 _CONFIDENCE_CEILING = 0.75
 
@@ -127,11 +132,25 @@ def _player_week_shares(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.
     team_totals = _team_week_totals(con, lo, hi)
     player_rz, team_rz = _redzone_touches(con, lo, hi)
 
+    # `status` is ground truth but retrospective: INA is the confirmed inactive list,
+    # published ~90 minutes before kickoff, so it is empty for a week that has not been
+    # played. `report_status` is the Friday designation and IS available before an
+    # upcoming game. Both are carried; see `_absent_events` for how each is used
+    # (D-0042).
     roster_q = f"""
-        SELECT DISTINCT season, week, team, gsis_id, position, status
-        FROM rosters_weekly
-        WHERE position IN ('QB','RB','WR','TE') AND game_type = 'REG'
-          AND status IN ('ACT','INA') AND season BETWEEN {lo} AND {hi}
+        SELECT DISTINCT r.season, r.week, r.team, r.gsis_id, r.position, r.status,
+               i.report_status
+        FROM rosters_weekly r
+        LEFT JOIN (
+            SELECT season, week, gsis_id, report_status FROM (
+                SELECT season, week, gsis_id, report_status,
+                       ROW_NUMBER() OVER (PARTITION BY season, week, gsis_id
+                                          ORDER BY date_modified DESC NULLS LAST) rn
+                FROM injuries WHERE season BETWEEN {lo} AND {hi}
+            ) WHERE rn = 1
+        ) i ON i.season = r.season AND i.week = r.week AND i.gsis_id = r.gsis_id
+        WHERE r.position IN ('QB','RB','WR','TE') AND r.game_type = 'REG'
+          AND r.status IN ('ACT','INA') AND r.season BETWEEN {lo} AND {hi}
     """
     roster = con.sql(roster_q).pl()
 
@@ -188,6 +207,35 @@ def _absent_events(con: duckdb.DuckDBPyConnection, lo: int, hi: int, shares: pl.
     )
     return events.filter(pl.col("trailing_role") >= _MIN_TRAILING_ROLE).select(
         ["season", "week", "team", "gsis_id", "position", "carries_share_L3", "targets_share_L3", "trailing_role"]
+    )
+
+
+def forward_absent_events(shares: pl.DataFrame) -> pl.DataFrame:
+    """Absences that are knowable *before* kickoff, for projecting a week not yet played.
+
+    ``_absent_events`` triggers on ``status == 'INA'`` — the confirmed inactive list,
+    published about 90 minutes before kickoff. It is ground truth and it is the right
+    basis for building the historical archive, but it is **empty for an upcoming week**,
+    so beneficiary signals contributed nothing at all to a live projection (D-0042).
+
+    This trigger is the Friday injury report instead. ``Out`` and ``Doubtful`` are
+    treated as absences on Phase 2's own measured active rates — **Out 0.07% active,
+    Doubtful 1.21%** — so calling them absent is a measurement, not an assumption.
+    ``Questionable`` is deliberately excluded: at 64.6% active it is not an absence, and
+    routing a starter's workload away on a coin flip would be worse than routing none.
+
+    Only the *trigger* is forward-looking. The uplift magnitudes still come from
+    ``_control_uplift_and_confidence``, learned from weeks the player genuinely missed,
+    so a pair that has never been observed produces nothing here — which is the honest
+    outcome when there is no evidence for it.
+    """
+    events = shares.filter(pl.col("report_status").is_in(_ABSENCE_DESIGNATIONS)).with_columns(
+        pl.max_horizontal(
+            pl.col("carries_share_L3").fill_null(0.0), pl.col("targets_share_L3").fill_null(0.0)
+        ).alias("trailing_role")
+    )
+    return events.filter(pl.col("trailing_role") >= _MIN_TRAILING_ROLE).select(
+        ["season", "week", "team", "gsis_id", "position", "trailing_role"]
     )
 
 
@@ -314,6 +362,28 @@ def _control_uplift_and_confidence(shares: pl.DataFrame, candidate_pairs: pl.Dat
     )
 
 
+def _unplayed_weeks(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
+    """Scheduled (season, week) pairs with no snap-count data yet — i.e. games that
+    have not been played.
+
+    A week is "played" when snap counts exist for it; that is the same signal the rest
+    of the pipeline treats as ground truth arriving. Used to confine the forward
+    beneficiary trigger (D-0042) to weeks where the outcome genuinely does not exist,
+    so the historical archive keeps recording what happened rather than what was
+    expected to.
+    """
+    q = f"""
+        SELECT DISTINCT s.season, s.week
+        FROM schedules s
+        WHERE s.game_type = 'REG' AND s.season BETWEEN {lo} AND {hi}
+          AND NOT EXISTS (
+              SELECT 1 FROM snap_counts sc
+              WHERE sc.season = s.season AND sc.week = s.week
+          )
+    """
+    return con.sql(q).pl()
+
+
 def build_beneficiary_rows(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> pl.DataFrame:
     lo, hi = _full_history_range(con)
     shares = _player_week_shares(con, lo, hi)
@@ -325,7 +395,42 @@ def build_beneficiary_rows(con: duckdb.DuckDBPyConnection, seasons: list[int]) -
     # with it via the inner join.
     events = naive_events.drop("expected_uplift").join(
         control, on=["absent_player_id", "beneficiary_player_id", "work_type"], how="inner"
-    ).rename({"control_uplift": "expected_uplift"}).drop("n_inactive")
+    ).rename({"control_uplift": "expected_uplift"}).drop("n_inactive").with_columns(
+        pl.lit("inactive").alias("absence_trigger")
+    )
+
+    # D-0042: the forward path. Candidate *discovery* above needs outcomes — it compares
+    # a teammate's realized share against his trailing baseline — so it can only ever
+    # look backwards. But the learned pair table is exactly what an upcoming week needs:
+    # for a player reported Out, who has historically absorbed his work, and by how much.
+    # Only the trigger is forward-looking; every magnitude still comes from weeks the
+    # player genuinely missed.
+    # Restricted to weeks that have not been played. For a played week the archive must
+    # record what actually happened — the confirmed-inactive trigger plus the observed
+    # uplift — and applying the learned expectation there instead would fill history
+    # with beneficiaries who did not in fact receive the work (measured: it inflated the
+    # archive from 9,264 rows to 25,275). The learned expectation is the right answer
+    # only where the outcome does not exist yet.
+    unplayed = _unplayed_weeks(con, lo, hi)
+    forward = (
+        forward_absent_events(shares)
+        .join(unplayed, on=["season", "week"], how="inner")
+        .select(["season", "week", "team", "gsis_id"])
+        .rename({"gsis_id": "absent_player_id"})
+        .join(control, on="absent_player_id", how="inner")
+        .rename({"control_uplift": "expected_uplift"})
+        .drop("n_inactive")
+        .with_columns(pl.lit("report").alias("absence_trigger"))
+    )
+
+    # A week that has been played uses the confirmed-inactive row, which is ground
+    # truth; the report-triggered row for the same absence is redundant there. `unique`
+    # keeps the first occurrence, and `events` is concatenated first, so historical rows
+    # win every collision and the forward path only ever adds weeks nothing else covers.
+    key = ["season", "week", "absent_player_id", "beneficiary_player_id", "work_type"]
+    events = pl.concat([events, forward.select(events.columns)], how="vertical_relaxed").unique(
+        subset=key, keep="first", maintain_order=True
+    )
 
     kickoffs = load_kickoffs(con, lo, hi)
 
@@ -340,10 +445,14 @@ def build_beneficiary_rows(con: duckdb.DuckDBPyConnection, seasons: list[int]) -
     """
     status = con.sql(status_q).pl()
 
+    # No status filter: this only answers "which team was the absent player on that
+    # week", which is true regardless of whether he was confirmed inactive or merely
+    # reported Out. Filtering to INA here left every forward-path row (D-0042) with a
+    # null team, hence no kickoff, hence a fallback observed_at it did not need.
     absent_team_q = f"""
         SELECT DISTINCT season, week, team, gsis_id AS absent_player_id
         FROM rosters_weekly WHERE position IN ('QB','RB','WR','TE') AND game_type='REG'
-          AND status = 'INA' AND season BETWEEN {lo} AND {hi}
+          AND status IN ('ACT','INA') AND season BETWEEN {lo} AND {hi}
     """
     absent_team = con.sql(absent_team_q).pl()
 

@@ -3,21 +3,24 @@
 Single source of truth for where the build is. The orchestrator maintains this; agents do not
 edit it.
 
-**Last updated:** 2026-09-17
+**Last updated:** 2026-09-23
 
 ---
 
 ## Current phase
 
-**Phase 5 — The calibration gate. PASSED, qualified.** Phase 6 is unblocked with two
-binding constraints (D-0038).
+**Live projection work, outside the original phase plan.** Phases 0-5 are built; the
+scope changed on 2026-09-22 (below) and Phases 6-7 as specified are cancelled.
 
-Phases 0–4 are committed. Phase 5 is complete in the working tree.
+**The calibration gate is STALE and its verdict does not describe the current models.**
+`reports/calibration.html` was generated 2026-09-22 14:57; `models/manifest.json` was
+rebuilt 18:02, after four fixes (D-0039, D-0040, D-0043) changed features and signals.
+Phase 5's "passed, qualified" ruling (D-0038) stands as a record of what was true then,
+**not as a current claim**. No probability this model emits should be described as
+validated until the gate is re-run.
 
-Phases 0–3 are committed (`6e6c56b`, `d12365a`). Phase 4 and the Phase 2 leakage fix are
-complete in the working tree.
-
-Phase 0 is committed (`6e6c56b`). Phases 1 and 2 are complete in the working tree.
+Committed through `b4e117b` (Phase 5). Everything after it — four bug fixes and their
+tests — is uncommitted in the working tree.
 
 ---
 
@@ -30,9 +33,9 @@ Phase 0 is committed (`6e6c56b`). Phases 1 and 2 are complete in the working tre
 | 2 | Availability model | **complete** | calibrated `P(active)` + reliability curve |
 | 3 | Features | **complete** | every column passes the as-of-kickoff test |
 | 4 | Distributional models | **complete** | `P(X > t)` at arbitrary `t`, all three targets |
-| 5 | **Calibration gate** | **passed (qualified)** | reliability + coverage, 8+ seasons walk-forward |
-| 6 | Lines + de-vig + EV | **next** | ranked EV table from a pasted week |
-| 7 | Report + weekly loop | not started | `make weekly` idempotent, `reports/week.html` |
+| 5 | **Calibration gate** | **passed, now STALE** | must re-run: features changed after the verdict |
+| 6 | ~~Lines + de-vig + EV~~ | **cancelled** | user does not want posted lines or EV (2026-09-22) |
+| 7 | Weekly projection report | **reshaped, not started** | projections board, no EV — replaces the cancelled EV board |
 
 Phase 5 is a hard gate. Nothing downstream of it runs on an uncalibrated model.
 

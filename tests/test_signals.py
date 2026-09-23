@@ -435,3 +435,57 @@ def test_build_signals_is_idempotent(con) -> None:
     first = sb.build_signals([CACHED_SEASON], con=con)
     second = sb.build_signals([CACHED_SEASON], con=con)
     assert first["per_season_row_counts"] == second["per_season_row_counts"]
+
+
+# --- forward beneficiary trigger (D-0042) --------------------------------------------
+
+
+def _shares_fixture() -> pl.DataFrame:
+    """Minimal `_player_week_shares`-shaped frame: one starter per designation."""
+    return pl.DataFrame(
+        {
+            "season": [2026] * 5,
+            "week": [3] * 5,
+            "team": ["DET"] * 5,
+            "gsis_id": ["out-starter", "doubtful-starter", "quest-starter", "out-scrub", "healthy"],
+            "position": ["RB", "WR", "RB", "WR", "RB"],
+            "status": ["ACT"] * 5,
+            "report_status": ["Out", "Doubtful", "Questionable", "Out", None],
+            "carries_share_L3": [0.55, 0.02, 0.50, 0.01, 0.60],
+            "targets_share_L3": [0.05, 0.30, 0.10, 0.02, 0.05],
+        }
+    )
+
+
+def test_forward_trigger_fires_on_out_and_doubtful_only() -> None:
+    ev = be.forward_absent_events(_shares_fixture())
+    got = set(ev["gsis_id"].to_list())
+    assert "out-starter" in got
+    assert "doubtful-starter" in got
+    # Questionable is 64.6% active — not an absence, however big the player's role.
+    assert "quest-starter" not in got
+    # No injury designation at all is not an absence either.
+    assert "healthy" not in got
+
+
+def test_forward_trigger_requires_a_real_trailing_role() -> None:
+    """A reported-Out player who was not playing anyway has no workload to reassign."""
+    ev = be.forward_absent_events(_shares_fixture())
+    assert "out-scrub" not in set(ev["gsis_id"].to_list())
+
+
+def test_absence_designations_exclude_questionable() -> None:
+    """Pins the measured basis for the trigger: Out 0.07% active, Doubtful 1.21%,
+    Questionable 64.6% — so only the first two are absences."""
+    assert set(be._ABSENCE_DESIGNATIONS) == {"Out", "Doubtful"}
+
+
+def test_unplayed_weeks_excludes_weeks_with_snap_data(con) -> None:
+    """The forward trigger must never overwrite history: a week with snap counts has a
+    real outcome and must not be served the learned expectation instead."""
+    unplayed = be._unplayed_weeks(con, 2016, 2026)
+    played = {(r[0], r[1]) for r in con.execute(
+        "SELECT DISTINCT season, week FROM snap_counts"
+    ).fetchall()}
+    overlap = {(r["season"], r["week"]) for r in unplayed.iter_rows(named=True)} & played
+    assert not overlap, f"weeks claimed unplayed but carrying snap data: {sorted(overlap)[:5]}"

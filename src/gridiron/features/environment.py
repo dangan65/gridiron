@@ -97,14 +97,41 @@ FROM team_game
 """
 
 _OPP_RANK_SQL = """
-WITH pts_allowed AS (
+WITH played AS (
     SELECT position, opponent_team AS defteam, season, week,
            SUM(COALESCE(fantasy_points_ppr, 0.0)) AS pts_allowed
     FROM player_stats
     WHERE season_type = 'REG' AND position IN {positions} AND season BETWEEN {lo} AND {hi}
     GROUP BY 1, 2, 3, 4
 ),
+-- D-0039: the row skeleton is the SCHEDULE, not player_stats. Built on player_stats
+-- alone, a defense has a row only for a week that has already been played, so the
+-- upcoming week has no row for the trailing window to attach to and every player in
+-- it gets a null opponent rank. The schedule is known months ahead; the points allowed
+-- are not, and that is exactly the split. Bye weeks correctly produce no row at all,
+-- since a team with no game has no schedule row either.
+sched AS (
+    SELECT season, week, home_team AS defteam FROM schedules
+    WHERE game_type = 'REG' AND season BETWEEN {lo} AND {hi}
+    UNION ALL
+    SELECT season, week, away_team AS defteam FROM schedules
+    WHERE game_type = 'REG' AND season BETWEEN {lo} AND {hi}
+),
+positions(position) AS (VALUES {positions_values}),
+skeleton AS (
+    SELECT s.season, s.week, s.defteam, p.position
+    FROM sched s CROSS JOIN positions p
+),
+pts_allowed AS (
+    SELECT k.position, k.defteam, k.season, k.week, pl.pts_allowed
+    FROM skeleton k
+    LEFT JOIN played pl
+      ON pl.season = k.season AND pl.week = k.week
+     AND pl.defteam = k.defteam AND pl.position = k.position
+),
 pts_allowed_trailing AS (
+    -- AVG ignores NULLs, so the unplayed week's own missing value never pollutes the
+    -- trailing mean; the window still reads the 4 weeks strictly before it.
     SELECT *,
         AVG(pts_allowed) OVER (
             PARTITION BY defteam, position ORDER BY (season * 100 + week)
@@ -132,5 +159,10 @@ def build_opp_pos_rank(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.D
     """One row per ``(season, week, defteam, position)`` in ``[lo, hi]``:
     ``opp_pos_rank_L4``. Join target on ``(season, week, opponent_team, position)`` —
     a player's own position, against the defense he faces that week."""
-    sql = _OPP_RANK_SQL.format(positions=_POSITIONS, lo=lo, hi=hi)
+    sql = _OPP_RANK_SQL.format(
+        positions=_POSITIONS,
+        positions_values=", ".join(f"('{p}')" for p in _POSITIONS),
+        lo=lo,
+        hi=hi,
+    )
     return con.sql(sql).pl()

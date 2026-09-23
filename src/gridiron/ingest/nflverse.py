@@ -62,6 +62,35 @@ KNOWN_EMPTY: dict[str, set[int]] = {
     "depth_charts": {2025},  # F1 / D-0004 — season/week-tagged history ends at 2024
 }
 
+# Tables that lag the current season: nflverse publishes them later than the weekly
+# stats, so mid-season a request for the live season raises a coverage ValueError from
+# the library itself. Distinct from KNOWN_EMPTY (a table that answers with zero rows):
+# here the table has no answer for the season at all, yet.
+#
+# A table may only be listed here if nothing downstream consumes it, because skipping
+# it must not silently weaken a feature. ``participation`` qualifies: D-0005 ruled its
+# ``route`` column play-level and therefore unusable as per-player route participation,
+# so no feature reads this table. If that ever changes, this entry must go, and the
+# right answer becomes "the live season cannot be projected until participation lands."
+LAGGING_TABLES: dict[str, str] = {
+    "participation": "not consumed by any feature (D-0005 — route is play-level)",
+}
+
+# The season/week-tagged portion of load_depth_charts ends here; later seasons return
+# only the untagged live-tracker block, which has no season column at all (D-0004).
+# Nothing in the model reads this table, so skipping past this boundary is safe.
+DEPTH_CHARTS_HISTORY_THROUGH = 2024
+
+
+def _is_season_coverage_error(exc: Exception) -> bool:
+    """True for nflreadpy's own "Season must be between X and Y" guard.
+
+    Matched narrowly on purpose: a lagging table must skip only when the library says
+    the season is outside its published range, never when a pull fails for any other
+    reason. A broad except here would turn a network failure into a silent data gap.
+    """
+    return isinstance(exc, ValueError) and "Season must be between" in str(exc)
+
 # Minimum accepted crosswalk rate for snap_counts.pfr_player_id -> players.pfr_id.
 # Measured baseline (Phase 0, 2016-2025): 99.92% (116 unmatched of 101,426 offensive-
 # snap rows). D-0010 requires an asserted floor with tolerance, not a hardcoded 99.92%
@@ -208,7 +237,25 @@ def _load_season_partitioned(
 
     if missing:
         logger.info("nflverse.%s: pulling seasons %s from network", table, missing)
-        raw = _with_retry(lambda: fetch_fn(missing))
+        try:
+            raw = _with_retry(lambda: fetch_fn(missing))
+        except Exception as exc:
+            # A declared-lagging table that the library says has no data for these
+            # seasons yet is skipped, loudly. Every other failure still propagates.
+            if table in LAGGING_TABLES and _is_season_coverage_error(exc):
+                logger.warning(
+                    "nflverse.%s: seasons %s not published yet (%s) — skipping. "
+                    "Reason this is safe: %s",
+                    table, missing, exc, LAGGING_TABLES[table],
+                )
+                seasons = [s for s in seasons if s not in missing]
+                if not seasons:
+                    return pl.DataFrame()
+                return pl.concat(
+                    [pl.read_parquet(_season_path(table, s)) for s in seasons],
+                    how="diagonal_relaxed",
+                )
+            raise
         raw = _prepare_for_cache(table, raw)
         raw = raw.with_columns(_season_filter_key(table, raw).alias("_season_key"))
         for s in missing:
@@ -221,6 +268,11 @@ def _load_season_partitioned(
 
 
 def _per_season_counts(df: pl.DataFrame, season_col: str = "season") -> dict[int, int]:
+    # A genuinely empty frame summarizes to {} — this is the LAGGING_TABLES skip path
+    # (a table with no data published for the requested seasons yet). A frame that has
+    # rows but no season column is still an error: that would be a real schema break.
+    if df.height == 0:
+        return {}
     if season_col not in df.columns:
         raise KeyError(f"no '{season_col}' column present to summarize by")
     d = df.with_columns(pl.col(season_col).cast(pl.Int64, strict=False))
@@ -328,7 +380,21 @@ def load_depth_charts_historical(seasons: Sequence[int], refresh: bool = False) 
     KNOWN_EMPTY here by design — the tagged schema has zero 2025 rows. **Excluded from
     the model entirely**; this exists for weekly-report bookkeeping only, never as a
     training feature."""
-    df = _load_season_partitioned("depth_charts", seasons, _fetch_depth_charts, refresh=refresh)
+    # The tagged history ends at 2024 (D-0004). A pull for a later season returns only
+    # the untagged live-tracker block, which has no `season` column at all, so it is
+    # skipped here rather than allowed to fail downstream on a missing column. Safe for
+    # the same reason 2025 is KNOWN_EMPTY: nothing in the model reads this table.
+    covered = [s for s in seasons if s <= DEPTH_CHARTS_HISTORY_THROUGH]
+    skipped = [s for s in seasons if s not in covered]
+    if skipped:
+        logger.warning(
+            "nflverse.depth_charts: seasons %s are past the tagged history (ends %d) — "
+            "skipping. Excluded from the model regardless (D-0004).",
+            skipped, DEPTH_CHARTS_HISTORY_THROUGH,
+        )
+    if not covered:
+        return pl.DataFrame()
+    df = _load_season_partitioned("depth_charts", covered, _fetch_depth_charts, refresh=refresh)
     return df.filter(pl.col("season").is_not_null())
 
 
