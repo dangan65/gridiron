@@ -3,6 +3,7 @@
 
 SEASONS ?= 2016,2017,2018,2019,2020,2021,2022,2023,2024,2025
 SEASON  ?= 2026
+WEEK    ?= 3
 
 setup:
 	uv sync
@@ -56,7 +57,7 @@ ev:
 	uv run gridiron ev --season $(SEASON) --report reports/ev_board.html
 
 report:
-	uv run gridiron report --season $(SEASON) --out reports/week.html
+	uv run gridiron report --season $(SEASON) --week $(WEEK) --out reports/week.html
 	@echo "open reports/week.html"
 
 weekly:

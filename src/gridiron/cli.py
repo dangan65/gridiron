@@ -9,6 +9,8 @@ clearly rather than with an ImportError or, worse, silently doing nothing.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import logging
 
 import typer
@@ -324,8 +326,23 @@ def ev(season: int | None = typer.Option(None), report: str | None = typer.Optio
 
 
 @app.command()
-def report(season: int | None = typer.Option(None), out: str | None = typer.Option(None)) -> None:
-    _stub("report", "Phase 7 (report + weekly loop)")
+def report(
+    season: int = typer.Option(..., help="Season to project, e.g. 2026"),
+    week: int = typer.Option(..., help="Week to project"),
+    out: str | None = typer.Option(None, help="Output path; defaults to reports/week.html"),
+) -> None:
+    """Generate the weekly projections board as static HTML (no server, by design)."""
+    from gridiron.ingest import warehouse as wh
+    from gridiron.report import week as week_report
+
+    out_path = Path(out) if out else week_report.default_out_path()
+    con = wh.open_warehouse()
+    try:
+        written = week_report.build_report(season, week, con, out_path)
+    finally:
+        con.close()
+    typer.echo(f"wrote {written}")
+    typer.echo(f"open {written}")
 
 
 @app.command()

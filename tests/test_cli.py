@@ -24,7 +24,9 @@ def test_unimplemented_phase_commands_fail_loud() -> None:
     # for their coverage. 'calibrate' is not smoke-tested via CliRunner.invoke() here
     # because a real invocation walks forward over the full warehouse history and fits
     # ~170 LightGBM boosters (same reason 'train' isn't invoked here either).
-    for cmd in ("backtest", "ev", "report", "weekly"):
+    # `report` implemented 2026-09-23 (the projections board); `ev` stays a stub
+    # permanently — posted lines and EV were cancelled from scope on 2026-09-22.
+    for cmd in ("backtest", "ev", "weekly"):
         result = runner.invoke(app, [cmd])
         assert result.exit_code == 1
         assert "not implemented yet" in result.output
@@ -62,3 +64,12 @@ def test_ingest_rejects_unknown_source() -> None:
 def test_ingest_requires_season_or_seasons() -> None:
     result = runner.invoke(app, ["ingest"])
     assert result.exit_code != 0
+
+
+def test_report_command_is_implemented_and_takes_season_and_week() -> None:
+    """`gridiron report` generates the projections board — the deliverable that replaced
+    the cancelled EV board (scope change 2026-09-22)."""
+    result = runner.invoke(app, ["report", "--help"])
+    assert result.exit_code == 0
+    assert "--season" in result.stdout
+    assert "--week" in result.stdout
