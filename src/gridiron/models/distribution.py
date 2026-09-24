@@ -150,18 +150,48 @@ class Predictor:
             out[mask] = calib.apply_calibrator(cal_dict, p_over_raw[mask])
         return out
 
+    def _conditional_mean(self, X: np.ndarray, target: str) -> np.ndarray:
+        """``E[X | used]`` straight from the stage-two model, before the availability
+        term is applied. Shared by both public mean methods so they cannot drift."""
+        if target == "receptions":
+            return self.receptions_model.mean(X)
+        grid = qm.predict_quantile_grid(self.yards_boosters[target], X)
+        return qm.yards_mean(grid)
+
     def predict_mean(self, df: pl.DataFrame, target: str) -> np.ndarray:
-        """E[X] = P(active and used) x E[X | used] — used for point-estimate (MAE)
-        comparisons against the naive baseline, not for pricing (the contract is
-        P(X > t), not a point)."""
+        """``E[X] = P(active and used) x E[X | used]`` — the unconditional expectation,
+        averaged over the worlds in which the player does not play.
+
+        This is the right quantity for MAE comparisons against the naive baseline, and
+        the wrong one to put in front of a reader asking "what will he do on Sunday?"
+        — see ``predict_conditional_mean``. Not a pricing output either; the contract
+        is ``P(X > t)``, not a point."""
         encoded, X = self._prep(df)
         p_active_used = encoded["p_active_used"].to_numpy()
-        if target == "receptions":
-            cond_mean = self.receptions_model.mean(X)
-        else:
-            grid = qm.predict_quantile_grid(self.yards_boosters[target], X)
-            cond_mean = qm.yards_mean(grid)
-        return p_active_used * cond_mean
+        return p_active_used * self._conditional_mean(X, target)
+
+    def predict_conditional_mean(self, df: pl.DataFrame, target: str) -> np.ndarray:
+        """``E[X | he plays and is used]`` — what the player does *if he suits up*.
+
+        This is the number a reader actually wants from a projections board, and
+        displaying the unconditional one in its place is a measured defect, not a
+        matter of taste. Over 2022-2026 walk-forward, among players who went on to
+        play, the unconditional projection ran **+8.40 yards low on receiving and
+        +7.79 on rushing**; conditioning removes almost exactly that much (rushing
+        signed error +7.79 -> -0.09).
+
+        It is deliberately *not* more accurate — MAE is essentially unchanged, because
+        this corrects which question is answered rather than how well the model
+        answers it. Expect the "actual cleared 90% of projection" rate to **fall**
+        (receiving 64.6% -> 40.5%), because the bar rises. That is the projection
+        becoming more right, not the model getting worse.
+
+        ``P(X > t)`` stays unconditional and is untouched by this: "will he exceed 39.5
+        yards" genuinely includes the world where he is inactive, and that is the
+        property Phase 5 verified to within 6.2pp out-of-sample.
+        """
+        _, X = self._prep(df)
+        return self._conditional_mean(X, target)
 
     def explain_row(self, df_row: pl.DataFrame, target: str) -> list[dict]:
         """Per-feature SHAP attribution for one player-week, from the stage-two

@@ -124,7 +124,15 @@ def _target_table(df: pl.DataFrame, predictor: Predictor, target: str) -> str:
     sub = df.filter(pl.col("position").is_in(_POSITIONS_FOR[target]))
     if sub.height == 0:
         return "<p class='muted'>No rows for this target.</p>"
-    sub = sub.with_columns(pl.Series("proj", predictor.predict_mean(sub, target)))
+    # A0: the headline is E[X | he plays], not the unconditional expectation. The
+    # unconditional number folds P(active) into the yardage, which reads as a forecast
+    # of Sunday but is an average over worlds where he is inactive — measured at +8.40
+    # yards low on receiving among players who went on to play. P(active) is shown in
+    # its own column instead, so the two questions stay separate.
+    sub = sub.with_columns([
+        pl.Series("proj", predictor.predict_conditional_mean(sub, target)),
+        pl.Series("proj_uncond", predictor.predict_mean(sub, target)),
+    ])
     sub = sub.sort("proj", descending=True).head(_TOP_N)
 
     thresholds = _THRESHOLDS[target]
@@ -147,12 +155,13 @@ def _target_table(df: pl.DataFrame, predictor: Predictor, target: str) -> str:
             f"<tr><td class='left'>{_esc(r['display_name'])}{flag}</td>"
             f"<td class='left'>{_esc(r['position'])}</td>"
             f"<td class='left'>{_esc(r['team'])} vs {_esc(r['opponent_team'])}</td>"
-            f"<td>{r['proj']:.1f}</td>{cells}"
+            f"<td><b>{r['proj']:.1f}</b></td>"
+            f"<td class='muted'>{r['proj_uncond']:.1f}</td>{cells}"
             f"<td>{float(r['p_active']):.2f}</td></tr>"
         )
     return (
         "<table><thead><tr><th>Player</th><th>Pos</th><th>Matchup</th>"
-        f"<th>Projection</th>{head}<th>P(active)</th></tr></thead>"
+        f"<th>If he plays</th><th>Expected</th>{head}<th>P(active)</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
     )
 
@@ -192,6 +201,17 @@ def build_report(season: int, week: int, con: duckdb.DuckDBPyConnection, out_pat
             f"<div class='callout ok'><b>Injury report loaded</b> — "
             f"{injury['n_report_rows']} designations for this week are reflected below.</div>"
         )
+
+    parts.append(
+        "<div class='callout'><b>Two projection columns, answering two questions.</b> "
+        "<b>If he plays</b> is <code>E[X | he suits up]</code> — the number you want when "
+        "you are asking what this player does on Sunday. <b>Expected</b> is that figure "
+        "multiplied by his chance of playing, which is the right quantity for scoring the "
+        "model but reads low as a forecast: measured over 2022-2026, among players who "
+        "went on to play, it ran <b>8.4 receiving yards and 7.8 rushing yards low</b>. "
+        "The threshold probabilities stay unconditional — \"will he exceed 39.5 yards\" "
+        "includes the world where he is inactive, and a scratch loses that question.</div>"
+    )
 
     parts.append(
         "<div class='callout'><b>What these numbers are, and what they are not.</b> "

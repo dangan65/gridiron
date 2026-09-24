@@ -373,3 +373,84 @@ def test_predictor_predict_over_stays_monotone_in_t_with_a_real_calibrator(tmp_p
             p_over = np.array([predictor.predict_over(df, target, float(t))[0] for t in t_grid])
             assert np.all(np.diff(p_over) <= 1e-9), f"monotonicity broken: target={target} position={position}"
             assert np.all((p_over >= -1e-9) & (p_over <= 1.0 + 1e-9))
+
+
+# --- A0: the conditional projection (spec 2026-09-24) ---------------------------------
+
+
+def _live_week_frame():
+    """A real feature frame for the most recent week in the warehouse."""
+    import duckdb
+    from gridiron.ingest import warehouse as wh
+
+    con = wh.open_warehouse()
+    try:
+        row = con.execute(
+            "SELECT season, MAX(week) FROM features GROUP BY season ORDER BY season DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        season, week = int(row[0]), int(row[1])
+        return con.execute(
+            "SELECT * FROM features WHERE season = ? AND week = ?", [season, week]
+        ).pl()
+    finally:
+        con.close()
+
+
+def test_conditional_mean_equals_unconditional_divided_by_availability():
+    """`predict_conditional_mean` answers 'what if he plays?'; `predict_mean` answers
+    'what do we expect, averaging over him possibly sitting'. The first is the second
+    divided by P(active and used) — that identity is the whole definition, so it is
+    pinned rather than assumed."""
+    df = _live_week_frame()
+    if df is None or df.height == 0:
+        pytest.skip("no feature rows in the warehouse")
+    try:
+        p = dist.Predictor.load()
+    except FileNotFoundError:
+        pytest.skip("no trained artifacts on disk")
+
+    encoded = stage1.compute_active_used_prob(ds.encode_features(df)[0])
+    pau = encoded["p_active_used"].to_numpy()
+    keep = ~np.isnan(pau) & (pau > 0.05)
+
+    for target in ("receiving_yards", "rushing_yards", "receptions"):
+        uncond = p.predict_mean(df, target)[keep]
+        cond = p.predict_conditional_mean(df, target)[keep]
+        np.testing.assert_allclose(cond, uncond / pau[keep], rtol=1e-9)
+
+
+def test_conditional_mean_is_never_below_the_unconditional_one():
+    """P(active and used) <= 1, so conditioning can only raise the number. A conditional
+    projection below its unconditional counterpart would mean the availability term
+    exceeded 1, which is incoherent."""
+    df = _live_week_frame()
+    if df is None or df.height == 0:
+        pytest.skip("no feature rows in the warehouse")
+    try:
+        p = dist.Predictor.load()
+    except FileNotFoundError:
+        pytest.skip("no trained artifacts on disk")
+    for target in ("receiving_yards", "rushing_yards", "receptions"):
+        uncond = p.predict_mean(df, target)
+        cond = p.predict_conditional_mean(df, target)
+        m = ~(np.isnan(uncond) | np.isnan(cond))
+        assert (cond[m] >= uncond[m] - 1e-9).all(), f"{target}: conditional fell below unconditional"
+
+
+def test_threshold_probabilities_are_unaffected_by_the_conditional_projection():
+    """The regression that matters most. `P(>t)` is unconditional by design — a scratch
+    loses that question — and it is the property verified within 6.2pp out-of-sample.
+    Adding a conditional point estimate must not perturb it."""
+    df = _live_week_frame()
+    if df is None or df.height == 0:
+        pytest.skip("no feature rows in the warehouse")
+    try:
+        p = dist.Predictor.load()
+    except FileNotFoundError:
+        pytest.skip("no trained artifacts on disk")
+    before = {t: p.predict_over(df, "receiving_yards", t) for t in (19.5, 39.5, 79.5)}
+    _ = p.predict_conditional_mean(df, "receiving_yards")
+    for t, vals in before.items():
+        np.testing.assert_allclose(p.predict_over(df, "receiving_yards", t), vals, rtol=1e-12)
