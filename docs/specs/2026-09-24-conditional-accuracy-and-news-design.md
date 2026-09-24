@@ -75,19 +75,59 @@ direction and must not be read as regression — the projection got more right, 
 
 ### Acceptance protocol — pre-registered, fixed before any code
 
-- **Metric:** conditional MAE among players who played, walk-forward, never shuffled.
-- **Bar:** improvement's 95% CI excludes zero **after Bonferroni correction for 4 tests
-  (α = 0.0125)**. Four experiments is where this project's own ~96-cell false-positive
-  warning starts to bite.
-- **Reporting:** per position group, never a pooled scalar (D-0019).
+**Two tests, not one. Both must pass.**
+
+**Test 1 — walk-forward.** Metric: conditional MAE among players who played, never
+shuffled. The model for season S trains only on seasons before S. Improvement's 95% CI
+must exclude zero **after Bonferroni correction for 4 tests (α = 0.0125)**.
+
+**Test 2 — frozen-design holdout.** *Added 2026-09-24 after E4, and now mandatory.*
+Re-derive the design using only seasons ≤ 2022, freeze every parameter, and apply it
+unchanged to 2023–2026. The improvement must survive on those untouched seasons.
+
+**Why the second test exists.** Walk-forward proves the *model* did not see the future.
+It does **not** prove the *analyst* did not. E4's design — "weeks 1–3", "slope
+shrinkage" — was chosen after inspecting a diagnostic computed across every season. That
+is researcher degrees of freedom, and it is invisible to walk-forward validation because
+the leakage is in hypothesis selection rather than in the fit.
+
+E4 passed both (walk-forward 9/9 seasons, +0.1096 MAE, 98.75% CI [+0.0367, +0.1829];
+frozen holdout 4/4 seasons, +0.1176, 98.75% CI [+0.0103, +0.2240]). Note the held-out
+interval is **much wider with a lower bound near zero** — that is the cost of researcher
+degrees of freedom appearing honestly instead of being hidden. An experiment that clears
+walk-forward but not the holdout is rejected.
+
+This project has now produced defects that survived because the check lived somewhere
+other than the mistake. This is the same pattern, one level up.
+
+**Other binding rules:**
+
+- Reported per position group, never a pooled scalar (D-0019).
 - **A tie is reported as a tie and the feature is dropped.** No retaining something
   because it ought to help.
-- Each experiment runs as its own change against the current model as control, and is
-  reported to the user before the next begins.
+- Each experiment runs against the current model as control and is reported before the
+  next begins.
+- **Check input availability for the live season first.** E1 died on this: its inputs
+  came from `participation`, which has zero 2026 rows. A feature that cannot be computed
+  for the week you want to project is worthless however well it backtests.
 
-**Expected outcome, stated in advance so it cannot be quietly revised:** given the R²
-ceiling in this sport, several experiments are likely to fail the bar. Three ties and one
-small win is a realistic and acceptable result.
+**Expected outcome, recorded in advance:** given the R² ceiling in this sport, most
+experiments will fail. **Actual result: 1 of 4 accepted.**
+
+---
+
+## Experiment results (completed 2026-09-24)
+
+| # | Verdict | Why |
+|---|---|---|
+| **E1** expected target share | **rejected** | `participation` has zero 2026 rows, so it cannot be computed live. Separately redundant: all nine candidate inputs are already model features, and an explicit expected-share term would be a *linear* recombination of what a GBM already combines non-linearly. Adds 1.83% to target-share prediction. |
+| **E2** garbage-time stripping | **rejected** | Negative on four tests (−3.0% replacing; −0.15% added; −0.13% on a season-to-date window). Garbage time is **not persistent** (team week-over-week r = −0.018) and it counts in the box score being predicted, so removing it discards real information. The "strip garbage time" heuristic targets *true talent*, a different quantity from *what the box score will say*. |
+| **E3** post-injury role suppression | **rejected** | No effect. Snap-share ratio 1.012 returning vs 1.005 control; target-share ratio 0.990 vs 0.974. Bootstrap on the per-player difference: **+0.011, 95% CI [−0.053, +0.074]** — straddles zero, wrong sign. The industry claim compares a returning player to his healthy peak; against his own recent form there is nothing. Survivorship also applies: a genuinely limited player is inactive, not in this sample. |
+| **E4** early-season shrinkage | **ACCEPTED**, rushing yards only | Slope of actual-on-predicted in weeks 1–3: rushing **0.931** [0.885, 0.979], receptions 0.919 [0.869, 0.965], receiving 0.999 [0.956, 1.038]. Only rushing cleared the MAE bar. Direction **reverses** by week 6 (slopes > 1), so this must never be applied season-wide. |
+
+**Why receptions failed despite the worst slope:** slope miscalibration and MAE are not
+the same quantity. An 8% slope error on something averaging ~3 with integer outcomes is a
+fraction of a reception, inside the noise. Only MAE was the acceptance criterion.
 
 ---
 

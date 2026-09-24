@@ -1264,3 +1264,104 @@ before Friday has no availability signal at all.
 **Why a skill rather than a comment:** agents read skills before working. These lessons
 are invisible in the code they would otherwise touch — the wrong version of every one of
 them looks completely ordinary.
+
+---
+
+## D-0046 — Four experiments, one accepted. The bar did not move.
+
+**Date:** 2026-09-24 · **Phase:** improvement · **Type:** experiment results
+
+Design spec `docs/specs/2026-09-24-conditional-accuracy-and-news-design.md`,
+approach 2 of 3, approved in conversation.
+
+**A0 — conditional projection. Shipped.** The board displayed
+`E[X] = P(active and used) x E[X | used]`, an expectation averaged over worlds where the
+player does not play, while a reader asks "what does he do on Sunday". Measured over
+2022–2026 among players who went on to play, the unconditional figure ran **+8.40
+receiving yards and +7.79 rushing yards low**; conditioning removes almost exactly that.
+Not an accuracy gain — MAE unchanged — a correctness fix to which question is answered.
+
+One thing the aggregate bias had hidden: on ATL@GB, Watson gains +6.8 yards from
+conditioning while Tucker Kraft gains +24.3, both at `P(active) = 0.98`. The difference is
+`p_used_given_active`, not availability. The old column was discounting a volatile-usage
+tight end as though he might not play, and **conflating "will be inactive" with "might
+have a quiet role" is exactly what a reader does not do when they see a low number.**
+
+**E1 — expected target share. Rejected, twice over.** Its inputs come from
+`participation`, which has **zero 2026 rows**; it cannot be computed for any week worth
+projecting. Separately it is redundant: all nine candidate inputs are already model
+features, so an explicit expected-share term is a *linear* recombination of what a
+gradient-boosted model already combines non-linearly. Measured lift over trailing share
+alone: **1.83%**.
+
+**E2 — garbage-time stripping. Rejected on four tests.** −3.0% replacing the trailing
+share, −0.15% added as a feature, −0.13% on a season-to-date window where sample size is
+not binding. **Two of my own explanations were wrong and both were tested rather than
+asserted:** garbage time is not persistent (team week-over-week **r = −0.018**), and the
+longer window that should have rescued the sample-size argument made it slightly worse.
+What remains is the plain reading — garbage-time production counts in the box score being
+predicted, so excluding it from the input discards real information. The heuristic comes
+from work measuring *true talent*, a different quantity from *what the box score will
+say*.
+
+**E3 — post-injury role suppression. Rejected.** Snap-share ratio 1.012 returning vs 1.005
+control; target-share ratio 0.990 vs 0.974; bootstrap on the per-player difference
+**+0.011, 95% CI [−0.053, +0.074]** — straddles zero and the point estimate is the wrong
+sign. The industry claim compares a returning player to his healthy peak; against his own
+trailing form there is no effect, and a genuinely limited player is inactive rather than
+in this sample.
+
+**E4 — early-season shrinkage. ACCEPTED, rushing yards only.** Slope of actual on
+predicted in weeks 1–3: rushing **0.931** [0.885, 0.979], receptions 0.919 [0.869, 0.965],
+receiving 0.999 [0.956, 1.038]. Only rushing cleared the MAE bar. **The direction reverses
+by week 6** (slopes > 1), so this must never be applied season-wide — a blanket version
+would degrade most of the year.
+
+Receptions had the worst slope and still showed no MAE gain, which is worth recording:
+**slope miscalibration and MAE are not the same quantity.** An 8% slope error on something
+averaging ~3 with integer outcomes is a fraction of a reception, inside the noise. Only
+MAE was the criterion.
+
+---
+
+## D-0047 — The frozen-design holdout is now mandatory for every experiment
+
+**Date:** 2026-09-24 · **Phase:** improvement · **Type:** design ruling — binding
+
+Walk-forward validation proves the **model** did not see the future. It does **not** prove
+the **analyst** did not.
+
+E4's design — "weeks 1–3", "slope shrinkage" — was selected after inspecting a diagnostic
+computed across every season. That is researcher degrees of freedom, and walk-forward is
+structurally blind to it, because the leakage sits in hypothesis selection rather than in
+the fit.
+
+**Ruling: every experiment must pass two tests.**
+
+1. **Walk-forward** — model trains only on prior seasons; improvement's CI excludes zero
+   after Bonferroni correction.
+2. **Frozen-design holdout** — re-derive the design from seasons ≤ 2022 only, freeze every
+   parameter, apply unchanged to 2023–2026. It must survive there.
+
+E4 passed both:
+
+| test | result |
+|---|---|
+| walk-forward | 9/9 seasons, +0.1096 MAE, 98.75% CI [+0.0367, +0.1829] |
+| frozen holdout | 4/4 seasons, +0.1176, 98.75% CI [+0.0103, +0.2240] |
+
+**The held-out interval is much wider and its lower bound sits near zero** (+0.010 against
++0.037). That gap *is* the cost of researcher degrees of freedom, appearing honestly
+rather than being hidden — and it is the number a reader should weigh.
+
+Step 1 of the holdout also confirmed the design would have been chosen identically from
+pre-2023 data: rushing showed slope 0.913 [0.849, 0.988] on ≤2022, and receiving correctly
+did **not** qualify (1.006 [0.945, 1.061]).
+
+**Also binding from this round: check live-season input availability before building.**
+E1 died on it. A feature that cannot be computed for the week you want to project is
+worthless however well it backtests.
+
+This project has repeatedly produced defects that survived because the check lived
+somewhere other than the mistake. This is that pattern one level up, and the holdout is
+the check placed where the mistake would be.

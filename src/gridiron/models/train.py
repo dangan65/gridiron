@@ -37,6 +37,7 @@ import polars as pl
 from gridiron.models import baseline as bl
 from gridiron.models import calibrate as calib
 from gridiron.models import dataset as ds
+from gridiron.models import early_shrink as es
 from gridiron.models import distribution as dist
 from gridiron.models import explain as explain_mod
 from gridiron.models import quantile as qm
@@ -102,6 +103,10 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
     }
     # every scored row, kept for the final pooled raw-vs-calibrated reliability report
     all_spot_rows: dict[str, list[dict]] = {t: [] for t in dist.ALL_TARGETS}
+    # out-of-sample CONDITIONAL predictions, kept so E4's early-season shrinkage can be
+    # fit on predictions the model never trained on (early_shrink.py). One frame per
+    # scored season per eligible target.
+    oos_conditional: list[pl.DataFrame] = []
 
     full_df = stage1.compute_active_used_prob(full_df)
     for target in dist.ALL_TARGETS:
@@ -146,6 +151,16 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
             p_active_used = test_df["p_active_used"].to_numpy()
             pred_mean = p_active_used * result["cond_mean"]
             actual = test_df[target].to_numpy()
+            if es.is_eligible(target):
+                oos_conditional.append(
+                    pl.DataFrame({
+                        "season": test_df["season"].to_numpy(),
+                        "week": test_df["week"].to_numpy(),
+                        "target": [target] * test_df.height,
+                        "cond_pred": result["cond_mean"],
+                        "actual": actual.astype(float),
+                    })
+                )
             baseline_pred = test_df[f"{target}_baseline"].to_numpy()
 
             mae_model = float(np.mean(np.abs(actual - pred_mean)))
@@ -224,6 +239,11 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
         "receptions_dispersion_by_season": pooled_diagnostics["receptions"],
         "calibrator_selection_history": calibrator_selection_history,
         "_pooled_calibration_pool": pool,  # consumed by run_training to fit the production calibrators
+        # consumed by run_training to fit E4's early-season shrinkage on out-of-sample
+        # conditional predictions rather than in-sample fits
+        "_oos_conditional": (
+            pl.concat(oos_conditional, how="vertical_relaxed") if oos_conditional else None
+        ),
     }
 
 
@@ -341,6 +361,30 @@ def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
     yards_models, receptions_model = fit_production_models(full_df_with_stage1, feature_names)
     shap_importances = compute_shap_importances(yards_models, receptions_model, full_df_with_stage1, feature_names)
 
+    # E4: early-season shrinkage of the CONDITIONAL projection, fit on the walk-forward
+    # OUT-OF-SAMPLE predictions — never in-sample fits — so the slope reflects how the
+    # model behaves on data it did not train on. Same discipline the calibrators use one
+    # level up. Only rushing yards is eligible, only weeks 1-3; early_shrink.py records
+    # the two acceptance tests that narrowed it to that cell.
+    early_shrink_params: dict[str, dict] = {}
+    oos = wf.get("_oos_conditional")
+    if oos is not None and oos.height:
+        for target in es.ELIGIBLE_TARGETS:
+            sub = oos.filter(pl.col("target") == target)
+            if not sub.height:
+                continue
+            params = es.fit_all(
+                sub.rename({"actual": target}), {target: sub["cond_pred"].to_numpy()}
+            )
+            early_shrink_params.update(params)
+    for target, params in early_shrink_params.items():
+        logger.info(
+            "early-season shrinkage fitted for %s: slope=%.4f centre=%.2f (n=%d)",
+            target, params["slope"], params["centre"], params["n"],
+        )
+    if not early_shrink_params:
+        logger.info("early-season shrinkage: nothing qualified — serving unshrunk")
+
     dist.save_artifacts(
         yards_models,
         receptions_model,
@@ -350,6 +394,7 @@ def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
             "trained_seasons": [lo, hi],
             "requested_seasons": seasons,
             "usage_threshold": ds.USAGE_THRESHOLD,
+            "early_shrink": early_shrink_params,
         },
     )
 

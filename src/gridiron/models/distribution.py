@@ -20,6 +20,7 @@ import numpy as np
 import polars as pl
 
 from gridiron.models import calibrate as calib
+from gridiron.models import early_shrink as es
 from gridiron.models import dataset as ds
 from gridiron.models import explain as explain_mod
 from gridiron.models import quantile as qm
@@ -73,6 +74,7 @@ class Predictor:
     receptions_model: NBReceptionsModel
     feature_names: list[str]
     calibrators: dict[str, dict[str, dict]]
+    early_shrink: dict[str, dict]
     manifest: dict
 
     @classmethod
@@ -97,12 +99,16 @@ class Predictor:
         # Older artifacts (pre-calibration) won't have this key — fall back to
         # identity everywhere rather than failing to load.
         calibrators = manifest.get("calibrators", {})
+        # E4 (see early_shrink.py). Absent on artifacts trained before it existed, in
+        # which case every projection is served unshrunk — identity, not an error.
+        early_shrink = manifest.get("early_shrink", {})
 
         return cls(
             yards_boosters=yards_boosters,
             receptions_model=receptions_model,
             feature_names=feature_names,
             calibrators=calibrators,
+            early_shrink=early_shrink,
             manifest=manifest,
         )
 
@@ -150,13 +156,22 @@ class Predictor:
             out[mask] = calib.apply_calibrator(cal_dict, p_over_raw[mask])
         return out
 
-    def _conditional_mean(self, X: np.ndarray, target: str) -> np.ndarray:
-        """``E[X | used]`` straight from the stage-two model, before the availability
-        term is applied. Shared by both public mean methods so they cannot drift."""
+    def _conditional_mean(self, X: np.ndarray, target: str, weeks: np.ndarray | None = None) -> np.ndarray:
+        """``E[X | used]`` from the stage-two model, then E4's early-season shrinkage.
+
+        Shared by both public mean methods so they cannot drift apart. The shrinkage is
+        a no-op outside weeks 1-3 and for every target but rushing yards — see
+        ``early_shrink.py`` for why widening it requires re-running both acceptance
+        tests. ``P(X > t)`` does not route through here and is deliberately untouched.
+        """
         if target == "receptions":
-            return self.receptions_model.mean(X)
-        grid = qm.predict_quantile_grid(self.yards_boosters[target], X)
-        return qm.yards_mean(grid)
+            raw = self.receptions_model.mean(X)
+        else:
+            grid = qm.predict_quantile_grid(self.yards_boosters[target], X)
+            raw = qm.yards_mean(grid)
+        if weeks is None or not es.is_eligible(target):
+            return raw
+        return es.apply(self.early_shrink.get(target), raw, weeks)
 
     def predict_mean(self, df: pl.DataFrame, target: str) -> np.ndarray:
         """``E[X] = P(active and used) x E[X | used]`` — the unconditional expectation,
@@ -168,7 +183,8 @@ class Predictor:
         is ``P(X > t)``, not a point."""
         encoded, X = self._prep(df)
         p_active_used = encoded["p_active_used"].to_numpy()
-        return p_active_used * self._conditional_mean(X, target)
+        weeks = df["week"].to_numpy() if "week" in df.columns else None
+        return p_active_used * self._conditional_mean(X, target, weeks)
 
     def predict_conditional_mean(self, df: pl.DataFrame, target: str) -> np.ndarray:
         """``E[X | he plays and is used]`` — what the player does *if he suits up*.
@@ -191,7 +207,8 @@ class Predictor:
         property Phase 5 verified to within 6.2pp out-of-sample.
         """
         _, X = self._prep(df)
-        return self._conditional_mean(X, target)
+        weeks = df["week"].to_numpy() if "week" in df.columns else None
+        return self._conditional_mean(X, target, weeks)
 
     def explain_row(self, df_row: pl.DataFrame, target: str) -> list[dict]:
         """Per-feature SHAP attribution for one player-week, from the stage-two
