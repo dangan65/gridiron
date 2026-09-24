@@ -60,14 +60,15 @@ break the one property that held up.
 | P(>t) | unconditional, including the chance he sits |
 
 **Expected effect:** removes the +8.40 / +7.79 yd bias. MAE unchanged. The ≥90% hit rate
-will **fall** (64.6% → ~47% among players who played) because the bar rises. That is the
-correct direction and must not be read as regression.
+will **fall**, because the bar rises. Measured, among players who played: receiving
+64.6% → 40.5%, rushing 65.3% → 47.4%, receptions 73.1% → 42.1%. That is the correct
+direction and must not be read as regression — the projection got more right, not worse.
 
 ### A1–A4. Four experiments, one at a time
 
 | # | Hypothesis | Build | Evidence for it |
 |---|---|---|---|
-| **E1** | Expected target share beats actual | Model target share from air yards, on-field-for-dropback proxy, formation; substitute for `target_share_L3` | PFF: predicted share is more stable year-over-year than actual and better predicts future actuals |
+| **E1** | Expected target share beats actual | Model target share from air yards, on-field-for-dropback proxy, formation; add **alongside** `target_share_L3`, not replacing it, so the model can weigh both and importance shows which it prefers | PFF: predicted share is more stable year-over-year than actual and better predicts future actuals |
 | **E2** | Garbage time pollutes trailing stats | Strip plays outside 5–95% win probability from trailing windows | Game script drives 64% of team scoring; trailing-by-17 target volume does not repeat |
 | **E3** | Returning players are active but diminished | Flag the 1–2 games after a missed week; learn snap-share suppression | A receiver back from soft-tissue may be active without his normal route share — binary active/inactive misses this |
 | **E4** | Early season needs shrinkage | Empirical-Bayes shrink weeks 1–3 toward position/role priors | Weeks 1–2 skill was half the pooled figure; EB shrinkage reports ~16.8% MSE gains on NFL data |
@@ -139,6 +140,14 @@ and Yahoo feeds within minutes. The cost is latency measured in minutes, which i
 immaterial for a pre-kickoff projection.
 
 ---
+
+## Sequencing
+
+A0 ships first and alone — it changes what the board means and its effect is already
+measured, so it must not be entangled with an experiment's result. Then E1…E4 one at a
+time, each reported before the next begins. Track B is independent of Track A and can run
+in any gap; it touches no trained feature. The two bugs below are prerequisites for
+trusting any live number and land before the experiments.
 
 ## Also in scope
 
