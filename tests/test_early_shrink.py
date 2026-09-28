@@ -54,13 +54,11 @@ def test_shrinkage_applies_only_to_early_weeks():
     np.testing.assert_array_equal(out[2:], pred[2:])        # weeks 4 and 12 untouched
 
 
-def test_only_rushing_yards_is_eligible():
-    """Only the cell that cleared the pre-registered bar. Receptions had the worst slope
-    (0.919) and still showed no MAE gain; receiving was already calibrated (0.999).
-    Widening this requires re-running the walk-forward AND the frozen-design holdout."""
-    assert es.is_eligible("rushing_yards")
-    assert not es.is_eligible("receptions")
-    assert not es.is_eligible("receiving_yards")
+def test_nothing_is_eligible_while_e4_is_disabled():
+    """Superseded by the disable. When E4 was live only rushing_yards was eligible;
+    it is now off entirely pending serve-population validation (D-0049)."""
+    for target in ("rushing_yards", "receptions", "receiving_yards"):
+        assert not es.is_eligible(target)
 
 
 def test_apply_with_no_params_is_identity():
@@ -81,5 +79,25 @@ def test_fit_all_ignores_ineligible_targets_and_late_weeks():
         "receptions": df["receptions"].to_numpy() / 0.9,
     }
     fitted = es.fit_all(df, preds)
-    assert "rushing_yards" in fitted
-    assert "receptions" not in fitted
+    # Nothing is eligible while E4 is disabled, so fit_all returns nothing at all.
+    assert fitted == {}
+
+
+def test_shrinkage_is_disabled_until_revalidated_on_the_serve_population():
+    """E4 is off. It helped on the population it was fitted on (`actual > 0`: +0.101 MAE,
+    10/10 seasons) and hurt on the population production actually serves (all RB/QB in
+    weeks 1-3: -0.411 MAE, 0/10 seasons) -- four times the magnitude, opposite sign.
+
+    Both acceptance tests measured the fit population. Neither measured the serve
+    population. Re-enabling requires a third test that does (D-0049)."""
+    assert es.ELIGIBLE_TARGETS == (), "E4 re-enabled without serve-population validation"
+    assert not es.is_eligible("rushing_yards")
+
+
+def test_disabled_shrinkage_leaves_predictions_untouched():
+    params = {"slope": 0.9, "centre": 30.0, "n": 1000}
+    pred = np.array([5.0, 30.0, 120.0])
+    # is_eligible gates the call site, so with nothing eligible the model never shrinks
+    assert not es.is_eligible("rushing_yards")
+    import numpy.testing as npt
+    npt.assert_array_equal(es.apply(None, pred, np.array([1, 1, 1])), pred)

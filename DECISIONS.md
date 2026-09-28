@@ -1365,3 +1365,90 @@ worthless however well it backtests.
 This project has repeatedly produced defects that survived because the check lived
 somewhere other than the mistake. This is that pattern one level up, and the holdout is
 the check placed where the mistake would be.
+
+---
+
+## D-0048 — Phases 6 and 7 as specified are cancelled (recording a decision made 2026-09-22)
+
+**Date:** 2026-09-28 (backdated record) · **Type:** scope ruling
+
+The user ruled on 2026-09-22 that this project produces **projections only** — no posted
+lines, no de-vig, no expected value, no market comparison. Phase 6 is cancelled outright;
+Phase 7's EV board is replaced by a projections board (`gridiron report`, shipping since
+2026-09-23).
+
+**Recorded six days late, which is itself the finding.** The audit found the cancellation
+lived in three lines of STATUS.md and **nowhere else** — no DECISIONS entry among 47,
+while PROJECT.md still tells every agent the output is "the de-vigged market
+probability, and the edge between them", PLAN.md still specifies Phases 6–7,
+README still advertises EV ranking, and `contracts/lines.md` opens by saying Phase 6
+"does not start until the Phase 5 calibration gate passes" — a gate that has since passed,
+making the contract read as an unblocked instruction.
+
+In a codebase whose operating model is *"agents read the contracts first"*, that is the
+defect most likely to cost someone an entire phase building a cancelled deliverable.
+
+`contracts/lines.md` is **retained**, not deleted: its research on why no free prop-line
+source exists is the reason nobody re-litigates it. It gets a cancellation banner instead.
+
+---
+
+## D-0049 — E4 is DISABLED. It was validated on a population it is not served to.
+
+**Date:** 2026-09-28 · **Phase:** improvement · **Type:** reversal of D-0046
+
+**E4 made rushing projections worse in production, in every season tested.**
+
+| population | n | MAE change | 95% CI | seasons improved |
+|---|---|---|---|---|
+| **validated on** (`actual > 0`) | 3,428 | **+0.1008** | [+0.0595, +0.1447] | **10/10** |
+| **actually served** (all RB/QB, wks 1–3) | 6,326 | **−0.4113** | [−0.4366, −0.3874] | **0/10** |
+
+Four times the magnitude, opposite sign. Verified independently by the orchestrator against the live
+manifest parameters (`slope 0.9298, centre 30.05`).
+
+**Mechanism.** `fit_all` filters to `actual > 0`, silently operationalising "played" as
+"gained positive rushing yards". `Predictor._conditional_mean` applies the result to every
+`rushing_yards` row in weeks 1–3, gated only on target and week — no position, usage, or
+range gate. 58% of served rows are backups and committee backs with `touches < 3`, whose
+raw prediction already averages **19.3 yards against 0.9 actual**. Shrinking pulls that
+*toward* the 30.05 centre, worsening an over-prediction that was already the problem.
+
+**Why both acceptance tests missed it.** Walk-forward and the frozen-design holdout are
+different tests of the same thing: whether the *design* generalises across time. Neither
+asked **which rows the code path touches**. I built a second test specifically to catch
+what the first could not see (D-0047), and both looked in the same place.
+
+**This is D-0047's own lesson, violated in the experiment whose write-up invokes it:**
+*"this project has repeatedly produced defects that survived because the check lived
+somewhere other than the mistake."*
+
+**Ruling: `ELIGIBLE_TARGETS = ()`.** The module stays, with the measurements in its
+docstring, because the finding is worth more than the feature. Two tests pin the disable.
+
+**Re-enabling requires a third mandatory test, now added to the protocol: evaluate on the
+population the code actually serves, not the population the parameters were fitted on.**
+A feature validated on a filtered slice must be gated to that slice at inference, or
+validated without it. E4 could return gated on `touches >= 3` — but only after that test
+exists and passes.
+
+---
+
+## D-0050 — Acceptance protocol: three tests, not two
+
+**Date:** 2026-09-28 · **Type:** design ruling — binding
+
+| # | test | catches |
+|---|---|---|
+| 1 | **Walk-forward** | the model seeing the future |
+| 2 | **Frozen-design holdout** | the *analyst* seeing the future (D-0047) |
+| 3 | **Serve-population evaluation** | the *evaluation* seeing a different population than production (D-0049) |
+
+Test 3 states: **measure the change on exactly the rows the inference code path will
+touch.** If a parameter is fitted on a filtered subset, either gate inference to that
+subset or evaluate on the unfiltered one. A result that holds on the fit population and
+reverses on the serve population is not a weaker result — it is the opposite result.
+
+Three tests now exist because three distinct blind spots have each shipped a defect. Each
+was added after the previous set proved insufficient, which is the honest reason to
+believe a fourth will eventually be needed.

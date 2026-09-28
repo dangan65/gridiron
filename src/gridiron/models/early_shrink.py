@@ -45,9 +45,30 @@ from __future__ import annotations
 import numpy as np
 import polars as pl
 
-#: Targets and weeks where shrinkage is applied. Deliberately narrow: only the cell that
-#: cleared the acceptance bar. Widening this requires re-running both tests.
-ELIGIBLE_TARGETS = ("rushing_yards",)
+#: DISABLED 2026-09-28. Nothing is eligible; ``apply`` is an identity everywhere.
+#:
+#: E4 was fitted and validated on rows where ``actual > 0`` and applied at inference to
+#: **every** RB/QB row in weeks 1-3. Those are not the same population, and the
+#: difference is not academic:
+#:
+#: | population | n | MAE change | seasons improved |
+#: |---|---|---|---|
+#: | validated on (`actual > 0`) | 3,428 | **+0.101** | 10/10 |
+#: | actually served (all RB/QB) | 6,326 | **-0.411** | **0/10** |
+#:
+#: Four times the magnitude, opposite sign. The cause is visible: 58% of served rows are
+#: backups and committee backs with `touches < 3`, whose raw prediction already averages
+#: 19.3 yards against 0.9 actual. Shrinking pulls that *toward* the 30.05 centre, making
+#: an existing over-prediction worse.
+#:
+#: Both acceptance tests -- walk-forward and the frozen-design holdout -- evaluated the
+#: fit population. Neither asked what population the code path actually touches. That is
+#: the failure D-0047 was written to prevent, committed in the experiment whose write-up
+#: invokes it.
+#:
+#: Re-enabling requires a third test: evaluate on the serve population, not the fit
+#: population. See D-0049.
+ELIGIBLE_TARGETS: tuple[str, ...] = ()
 MAX_WEEK = 3
 
 #: A fitted slope outside this range is rejected as implausible and falls back to
