@@ -38,3 +38,8 @@ FEATURES_DIR = DERIVED_DIR / "features"
 # subdirectories), matching the repo's existing .gitignore pattern (models/*.txt,
 # models/*.json, models/*.pkl, everything except models/.gitkeep).
 MODELS_DIR = PROJECT_ROOT / "models"
+
+#: Walk-forward out-of-sample predictions, written by `gridiron train` and read by the
+#: weekly board's per-player track record. Separate from models/ because it is evidence
+#: about the model rather than part of it.
+OOS_PREDICTIONS_PATH = DERIVED_DIR / "oos_predictions.parquet"

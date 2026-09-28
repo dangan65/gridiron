@@ -38,6 +38,7 @@ from gridiron.models import baseline as bl
 from gridiron.models import calibrate as calib
 from gridiron.models import dataset as ds
 from gridiron.models import early_shrink as es
+from gridiron.paths import OOS_PREDICTIONS_PATH
 from gridiron.models import distribution as dist
 from gridiron.models import explain as explain_mod
 from gridiron.models import quantile as qm
@@ -151,11 +152,16 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
             p_active_used = test_df["p_active_used"].to_numpy()
             pred_mean = p_active_used * result["cond_mean"]
             actual = test_df[target].to_numpy()
-            if es.is_eligible(target):
+            # Collected for every target, not just the shrinkage-eligible one: the
+            # per-player track record on the weekly board needs genuinely
+            # out-of-sample predictions, and grading the model on weeks it trained on
+            # would be self-marking.
+            if True:
                 oos_conditional.append(
                     pl.DataFrame({
                         "season": test_df["season"].to_numpy(),
                         "week": test_df["week"].to_numpy(),
+                        "player_id": test_df["player_id"].to_numpy(),
                         "target": [target] * test_df.height,
                         "cond_pred": result["cond_mean"],
                         "actual": actual.astype(float),
@@ -397,6 +403,15 @@ def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
             "early_shrink": early_shrink_params,
         },
     )
+
+    # Persist the out-of-sample predictions so the weekly board can show a per-player
+    # track record without re-running the walk-forward. These are what the model said
+    # BEFORE each game, from a fit that never saw that season.
+    oos = wf.get("_oos_conditional")
+    if oos is not None and oos.height:
+        OOS_PREDICTIONS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        oos.write_parquet(OOS_PREDICTIONS_PATH)
+        logger.info("wrote %d out-of-sample predictions to %s", oos.height, OOS_PREDICTIONS_PATH)
 
     summary = {
         "seasons_trained_on": [lo, hi],

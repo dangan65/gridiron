@@ -480,12 +480,62 @@ def test_absence_designations_exclude_questionable() -> None:
     assert set(be._ABSENCE_DESIGNATIONS) == {"Out", "Doubtful"}
 
 
-def test_unplayed_weeks_excludes_weeks_with_snap_data(con) -> None:
-    """The forward trigger must never overwrite history: a week with snap counts has a
-    real outcome and must not be served the learned expectation instead."""
-    unplayed = be._unplayed_weeks(con, 2016, 2026)
-    played = {(r[0], r[1]) for r in con.execute(
-        "SELECT DISTINCT season, week FROM snap_counts"
-    ).fetchall()}
-    overlap = {(r["season"], r["week"]) for r in unplayed.iter_rows(named=True)} & played
-    assert not overlap, f"weeks claimed unplayed but carrying snap data: {sorted(overlap)[:5]}"
+def test_unplayed_team_weeks_excludes_completed_games(con) -> None:
+    """The forward trigger must never overwrite history, and must stay live for teams
+    whose game has not kicked off.
+
+    Judged per TEAM-week. On 2026-09-27 ATL and GB had played Thursday while thirty
+    teams had not; week-granular logic called all of week 3 "played" and silenced this
+    trigger for every Sunday team, exactly when 69 players were listed Out."""
+    unplayed = be._unplayed_team_weeks(con, 2016, 2026)
+    completed = {
+        (r[0], r[1], r[2])
+        for r in con.execute(
+            """SELECT season, week, home_team FROM schedules
+               WHERE game_type='REG' AND result IS NOT NULL
+               UNION ALL
+               SELECT season, week, away_team FROM schedules
+               WHERE game_type='REG' AND result IS NOT NULL"""
+        ).fetchall()
+    }
+    claimed = {(r["season"], r["week"], r["team"]) for r in unplayed.iter_rows(named=True)}
+    assert not (claimed & completed), "team-weeks claimed unplayed but the game is final"
+
+
+def test_unplayed_team_weeks_keeps_a_part_played_week_live(con) -> None:
+    """The regression that motivated team-week granularity: a week containing both a
+    finished game and an upcoming one must still report the upcoming teams."""
+    rows = con.execute(
+        """SELECT season, week FROM schedules WHERE game_type='REG'
+           GROUP BY season, week
+           HAVING COUNT(*) FILTER (WHERE result IS NOT NULL) > 0
+              AND COUNT(*) FILTER (WHERE result IS NULL) > 0
+           LIMIT 1"""
+    ).fetchall()
+    if not rows:
+        pytest.skip("no part-played week in the warehouse right now")
+    season, week = int(rows[0][0]), int(rows[0][1])
+    unplayed = be._unplayed_team_weeks(con, season, season)
+    still_live = unplayed.filter(pl.col("week") == week)
+    assert still_live.height > 0, (
+        f"{season} wk{week} is part-played; the unplayed teams must still be reported"
+    )
+
+
+def test_forward_beneficiaries_must_be_current_teammates(con) -> None:
+    """Regression from the first live game day. The learned pair table comes from weeks
+    when two players WERE teammates; applying it forward without a roster check routed
+    Rico Dowdle's (PIT) carries to Tony Pollard (TEN) and his targets to CeeDee Lamb
+    (DAL). 18 of 56 week-3 rows crossed teams. A beneficiary must share a team with the
+    absent player in the week being projected."""
+    rows = con.execute(
+        """
+        SELECT COUNT(*) FROM signals s
+        JOIN (SELECT DISTINCT gsis_id, season, week, team FROM rosters_weekly) ra
+          ON ra.gsis_id = s.absent_player_id AND ra.season = s.season AND ra.week = s.week
+        JOIN (SELECT DISTINCT gsis_id, season, week, team FROM rosters_weekly) rb
+          ON rb.gsis_id = s.player_id AND rb.season = s.season AND rb.week = s.week
+        WHERE s.signal_type = 'beneficiary' AND ra.team <> rb.team
+        """
+    ).fetchone()[0]
+    assert rows == 0, f"{rows} beneficiary rows route work between different teams"

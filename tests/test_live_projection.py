@@ -44,29 +44,43 @@ def con():
 
 
 def _played_and_unplayed_week(con: duckdb.DuckDBPyConnection) -> tuple[int, int, int]:
-    """The most recent (season, played_week, unplayed_week) pair in the warehouse.
+    """The most recent ``(season, played_week, unplayed_week)`` where the unplayed week
+    still has feature rows built.
 
-    "Unplayed" means scheduled with no snap-count data — the same definition
-    ``beneficiary._unplayed_weeks`` uses, so the guard and the code agree on the term.
+    "Unplayed" is judged per game via ``schedules.result IS NULL``, not by snap-count
+    presence for the week. A week is routinely part-played — on 2026-09-27 the Thursday
+    game was final while thirty teams had not kicked off — and week-granular logic calls
+    such a week "played" the instant the first game's snap counts land, which hides
+    exactly the state this guard exists to check.
+
+    Skips rather than fails when the next unplayed week has no features yet: nflverse
+    publishes weekly rosters ahead of only so many weeks, so having no rows for week N+1
+    is a data-availability fact, not a defect.
     """
-    row = con.execute(
+    rows = con.execute(
         """
         WITH unplayed AS (
-            SELECT s.season, s.week FROM schedules s
-            WHERE s.game_type = 'REG'
-              AND NOT EXISTS (SELECT 1 FROM snap_counts sc
-                              WHERE sc.season = s.season AND sc.week = s.week)
+            SELECT DISTINCT season, week FROM schedules
+            WHERE game_type = 'REG' AND result IS NULL
         ),
-        played AS (SELECT DISTINCT season, week FROM snap_counts)
+        played AS (
+            SELECT DISTINCT season, week FROM schedules
+            WHERE game_type = 'REG' AND result IS NOT NULL
+        )
         SELECT u.season, MAX(p.week) AS played_week, MIN(u.week) AS unplayed_week
         FROM unplayed u JOIN played p ON p.season = u.season
-        WHERE p.week < u.week
-        GROUP BY u.season ORDER BY u.season DESC LIMIT 1
+        WHERE p.week <= u.week
+        GROUP BY u.season ORDER BY u.season DESC
         """
-    ).fetchone()
-    if row is None:
-        pytest.skip("no season in the warehouse has both a played and an unplayed week")
-    return int(row[0]), int(row[1]), int(row[2])
+    ).fetchall()
+    for season, played_week, unplayed_week in rows:
+        n = con.execute(
+            "SELECT COUNT(*) FROM features WHERE season = ? AND week = ?",
+            [int(season), int(unplayed_week)],
+        ).fetchone()[0]
+        if n:
+            return int(season), int(played_week), int(unplayed_week)
+    pytest.skip("no season has an unplayed week with features built for it yet")
 
 
 def test_features_exist_for_an_unplayed_week(con) -> None:

@@ -362,24 +362,24 @@ def _control_uplift_and_confidence(shares: pl.DataFrame, candidate_pairs: pl.Dat
     )
 
 
-def _unplayed_weeks(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
-    """Scheduled (season, week) pairs with no snap-count data yet — i.e. games that
-    have not been played.
+def _unplayed_team_weeks(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
+    """``(season, week, team)`` rows whose game has not been played.
 
-    A week is "played" when snap counts exist for it; that is the same signal the rest
-    of the pipeline treats as ground truth arriving. Used to confine the forward
-    beneficiary trigger (D-0042) to weeks where the outcome genuinely does not exist,
-    so the historical archive keeps recording what happened rather than what was
-    expected to.
+    **Team-week, not week.** A week is routinely part-played: on 2026-09-27, ATL and GB
+    had played Thursday while thirty teams kicked off that afternoon. Week-granular logic
+    classified the whole of week 3 as "played" the moment the Thursday snap counts landed,
+    which silenced this trigger for every Sunday team — precisely when 69 players were
+    listed Out and the signal was most wanted.
+
+    ``schedules.result`` is the signal rather than snap-count presence: it is null until
+    the game is complete, and it is per game rather than per week.
     """
     q = f"""
-        SELECT DISTINCT s.season, s.week
-        FROM schedules s
-        WHERE s.game_type = 'REG' AND s.season BETWEEN {lo} AND {hi}
-          AND NOT EXISTS (
-              SELECT 1 FROM snap_counts sc
-              WHERE sc.season = s.season AND sc.week = s.week
-          )
+        SELECT season, week, home_team AS team FROM schedules
+        WHERE game_type = 'REG' AND season BETWEEN {lo} AND {hi} AND result IS NULL
+        UNION ALL
+        SELECT season, week, away_team AS team FROM schedules
+        WHERE game_type = 'REG' AND season BETWEEN {lo} AND {hi} AND result IS NULL
     """
     return con.sql(q).pl()
 
@@ -411,13 +411,27 @@ def build_beneficiary_rows(con: duckdb.DuckDBPyConnection, seasons: list[int]) -
     # with beneficiaries who did not in fact receive the work (measured: it inflated the
     # archive from 9,264 rows to 25,275). The learned expectation is the right answer
     # only where the outcome does not exist yet.
-    unplayed = _unplayed_weeks(con, lo, hi)
+    unplayed = _unplayed_team_weeks(con, lo, hi)
+
+    # The pair table is learned from history, when these two WERE teammates. Applying it
+    # forward without checking the current roster routes a starter's workload to a player
+    # on another team: on 2026-09-27 this handed Rico Dowdle's (PIT) carries to Tony
+    # Pollard (TEN) and his targets to CeeDee Lamb (DAL) — 18 of 56 rows crossed teams.
+    # A beneficiary must be a teammate in the week being projected.
+    roster_now = shares.select(["season", "week", "gsis_id", "team"]).unique()
     forward = (
         forward_absent_events(shares)
-        .join(unplayed, on=["season", "week"], how="inner")
+        .join(unplayed, on=["season", "week", "team"], how="inner")
         .select(["season", "week", "team", "gsis_id"])
         .rename({"gsis_id": "absent_player_id"})
         .join(control, on="absent_player_id", how="inner")
+        .join(
+            roster_now.rename({"gsis_id": "beneficiary_player_id", "team": "beneficiary_team"}),
+            on=["season", "week", "beneficiary_player_id"],
+            how="inner",
+        )
+        .filter(pl.col("team") == pl.col("beneficiary_team"))
+        .drop("beneficiary_team")
         .rename({"control_uplift": "expected_uplift"})
         .drop("n_inactive")
         .with_columns(pl.lit("report").alias("absence_trigger"))

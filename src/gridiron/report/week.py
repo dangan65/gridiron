@@ -25,7 +25,12 @@ from pathlib import Path
 import duckdb
 import polars as pl
 
+import glob
+
 from gridiron.models.distribution import Predictor
+from gridiron.paths import OOS_PREDICTIONS_PATH
+from gridiron.report import player_panel as pp
+from gridiron.signals import news_resolve as nr
 from gridiron.paths import PROJECT_ROOT
 
 # Thresholds shown per target. Chosen to bracket a typical starter's range so the
@@ -67,6 +72,15 @@ code { background: #eee; padding: 1px 5px; border-radius: 3px; }
 .flag { font-size: .78rem; padding: 1px 6px; border-radius: 9px; background: #b30000; color: #fff; }
 .flag.q { background: #d99400; }
 .muted { color: #777; font-size: .85rem; }
+.newsflag { font-size: .72rem; color: #0645ad; text-decoration: underline; white-space: nowrap; }
+.newsflag:hover { color: #b30000; }
+details.newsitem:target { background: #fffbe6; outline: 2px solid #d99400; }
+details.newsitem { margin: .35rem 0; }
+details.newsitem summary { cursor: pointer; font-weight: 600; font-size: .9rem; }
+.newslist { margin: .3rem 0 .6rem 1.2rem; font-size: .85rem; }
+.newslist li { margin: .18rem 0; }
+.newslist .src { color: #777; font-size: .78rem; }
+.override { background: #fff0f0; border-left: 4px solid #b30000; padding: .6rem .9rem; margin: .5rem 0; }
 footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #ccc; color: #666; font-size: .85rem; }
 """
 
@@ -120,7 +134,55 @@ def _beneficiary_rows(con: duckdb.DuckDBPyConnection, season: int, week: int) ->
     ).pl()
 
 
-def _target_table(df: pl.DataFrame, predictor: Predictor, target: str) -> str:
+def load_player_news(con: duckdb.DuckDBPyConnection, season: int) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Archived news resolved to players, plus any designation overrides (B2/B4).
+
+    Returns ``(resolved_items, overrides)``. Both are **live-only** — see
+    ``news_resolve``: they inform what a human reads here and never a trained feature.
+    Missing or empty archive is not an error; the board simply says so.
+    """
+    files = glob.glob("data/raw/news/**/*.parquet", recursive=True)
+    empty = pl.DataFrame()
+    if not files:
+        return empty, empty
+    items = pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed").unique(
+        subset=["source", "url"]
+    )
+    roster = con.execute(
+        """
+        SELECT DISTINCT p.gsis_id, p.display_name, r.team, r.position
+        FROM rosters_weekly r JOIN players p ON p.gsis_id = r.gsis_id
+        WHERE r.season = ? AND r.position IN ('QB','RB','WR','TE')
+          AND r.status IN ('ACT','INA')
+        """,
+        [season],
+    ).pl()
+    if roster.height == 0:
+        return empty, empty
+    resolved = nr.resolve_items(items, roster).filter(pl.col("gsis_id").is_not_null())
+    overrides = nr.build_overrides(items, roster)
+    return resolved, overrides
+
+
+def _news_block(player_id: str, news: pl.DataFrame) -> str:
+    """Collapsed per-player news, expandable in place. Native <details>, no JavaScript."""
+    if news.height == 0:
+        return ""
+    rows = news.filter(pl.col("gsis_id") == player_id)
+    if rows.height == 0:
+        return ""
+    lis = []
+    for r in rows.sort("published_at", descending=True, nulls_last=True).head(6).iter_rows(named=True):
+        when = str(r.get("published_at") or "")[:10]
+        lis.append(
+            f"<li><a href='{_esc(r.get('url'))}' target='_blank' rel='noopener'>"
+            f"{_esc(str(r.get('title'))[:120])}</a>"
+            f" <span class='src'>{_esc(r.get('source'))}{' · ' + when if when else ''}</span></li>"
+        )
+    return f"<ul class='newslist'>{''.join(lis)}</ul>"
+
+
+def _target_table(df: pl.DataFrame, predictor: Predictor, target: str, news: pl.DataFrame | None = None) -> str:
     sub = df.filter(pl.col("position").is_in(_POSITIONS_FOR[target]))
     if sub.height == 0:
         return "<p class='muted'>No rows for this target.</p>"
@@ -141,6 +203,17 @@ def _target_table(df: pl.DataFrame, predictor: Predictor, target: str) -> str:
     head = "".join(f"<th>P(&gt;{t})</th>" for t in thresholds)
     rows: list[str] = []
     for i, r in enumerate(sub.iter_rows(named=True)):
+        has_news = (
+            news is not None and news.height
+            and news.filter(pl.col("gsis_id") == r["player_id"]).height > 0
+        )
+        # A real anchor, not a styled span. The first version of this was a <span>
+        # coloured link-blue: it looked clickable and was not, which is worse than
+        # leaving it unstyled.
+        news_mark = (
+            f" <a class='newsflag' href='#news-{_esc(r['player_id'])}'>&#9432; news</a>"
+            if has_news else ""
+        )
         status = r.get("report_status") or ""
         flag = ""
         if status in ("Out", "Doubtful"):
@@ -152,7 +225,9 @@ def _target_table(df: pl.DataFrame, predictor: Predictor, target: str) -> str:
             for t in thresholds
         )
         rows.append(
-            f"<tr><td class='left'>{_esc(r['display_name'])}{flag}</td>"
+            f"<tr><td class='left'>"
+            f"<a href='#p-{_esc(r['player_id'])}'>{_esc(r['display_name'])}</a>"
+            f"{flag}{news_mark}</td>"
             f"<td class='left'>{_esc(r['position'])}</td>"
             f"<td class='left'>{_esc(r['team'])} vs {_esc(r['opponent_team'])}</td>"
             f"<td><b>{r['proj']:.1f}</b></td>"
@@ -175,6 +250,7 @@ def build_report(season: int, week: int, con: duckdb.DuckDBPyConnection, out_pat
     predictor = Predictor.load()
     injury = _injury_state(con, season, week)
     bene = _beneficiary_rows(con, season, week)
+    news, overrides = load_player_news(con, season)
 
     parts: list[str] = [
         "<!doctype html><html><head><meta charset='utf-8'>",
@@ -229,7 +305,115 @@ def build_report(season: int, week: int, con: duckdb.DuckDBPyConnection, out_pat
 
     for target in ("receiving_yards", "rushing_yards", "receptions"):
         parts.append(f"<h2>{_TARGET_LABELS[target]}</h2>")
-        parts.append(_target_table(df, predictor, target))
+        parts.append(_target_table(df, predictor, target, news))
+
+    if overrides.height:
+        rows = "".join(
+            f"<div class='override'><b>{_esc(o['designation'])}</b> — "
+            f"<a href='{_esc(o.get('url'))}' target='_blank' rel='noopener'>"
+            f"{_esc(str(o.get('title'))[:110])}</a> "
+            f"<span class='muted'>({_esc(o.get('source'))})</span></div>"
+            for o in overrides.head(15).iter_rows(named=True)
+        )
+        parts.append(
+            "<h2>News-reported designations</h2>"
+            "<div class='callout stop'><b>These are reported by a news feed and are NOT "
+            "priced by the model.</b> They are shown so you can see them, and flagged "
+            "live-only: there is no archive of historical news with honest timestamps, so "
+            "nothing here can be validated and nothing here feeds a trained feature. "
+            "Treat them as a reason to look, not as a number.</div>" + rows
+        )
+
+    # --- per-player panels ---------------------------------------------------------
+    oos = pp.load_oos(OOS_PREDICTIONS_PATH)
+    # Played-ness is per TEAM-week, not per week. On a Sunday, the Thursday game is
+    # complete while thirty teams have not kicked off; treating the whole week as played
+    # puts "actual 0.0" against players whose game has not happened. schedules.result is
+    # null until a game is final, which is the per-game signal we need.
+    played_team_weeks = {
+        (int(r[0]), str(r[1]))
+        for r in con.execute(
+            """
+            SELECT week, home_team FROM schedules
+            WHERE season = ? AND game_type = 'REG' AND result IS NOT NULL
+            UNION ALL
+            SELECT week, away_team FROM schedules
+            WHERE season = ? AND game_type = 'REG' AND result IS NOT NULL
+            """,
+            [season, season],
+        ).fetchall()
+    }
+    parts.append("<h2>Players</h2>")
+    parts.append(
+        "<div class='callout'><b>Track record is out-of-sample only.</b> Each row is what "
+        "the model said <i>before</i> that game, from a fit that never saw the season. "
+        "Weeks the current model trained on are excluded — grading itself on those would "
+        "flatter it while reading exactly like a record. The table is short early in a "
+        "season and grows a row each week.<br><br>"
+        "<b>The summary is generated from the numbers beside it</b>, not written by a "
+        "language model: every clause is traceable to a displayed value, so it cannot "
+        "invent a detail.</div>"
+    )
+    shown = df.sort("p_active", descending=True)
+    panels = []
+    for r in shown.iter_rows(named=True):
+        pid = r["player_id"]
+        player_played = {w for (w, tm) in played_team_weeks if tm == r["team"]}
+        rec = pp.track_record(oos, pid, season, player_played)
+        has_news = news.height and news.filter(pl.col("gsis_id") == pid).height > 0
+        if rec.height == 0 and not has_news and float(r.get("p_active") or 0) < 0.5:
+            continue  # nothing to say about him yet
+        drivers = None
+        try:
+            drivers = predictor.explain_row(df.filter(pl.col("player_id") == pid), "receiving_yards")
+        except Exception:
+            drivers = None
+        news_html = _news_block(pid, news) if has_news else ""
+        panels.append(
+            f"<details class='newsitem' id='p-{_esc(pid)}'>"
+            f"<summary>{_esc(r['display_name'])} <span class='src'>"
+            f"{_esc(r['position'])} · {_esc(r['team'])} vs {_esc(r['opponent_team'])}</span></summary>"
+            f"<p>{pp.generate_summary(r, rec)}</p>"
+            f"<p class='muted'>{pp.usage_summary(r)}</p>"
+            f"<b>Track record (out-of-sample)</b>{pp.render_track_record(rec)}"
+            f"{pp.render_drivers(drivers)}"
+            f"{('<b>News</b>' + news_html) if news_html else ''}"
+            f"</details>"
+        )
+    parts.append(f"<p class='muted'>{len(panels)} players with something to show.</p>")
+    parts.append("".join(panels))
+
+    parts.append("<h2>Player news</h2>")
+    if news.height == 0:
+        parts.append(
+            "<p class='muted'>No archived news resolved to a rostered skill player. Run "
+            "<code>gridiron ingest --seasons &lt;year&gt; --sources news</code> to pull the "
+            "feeds.</p>"
+        )
+    else:
+        named = news.join(
+            con.execute("SELECT gsis_id, display_name FROM players").pl(),
+            on="gsis_id", how="left",
+        )
+        blocks = []
+        for pid, grp in named.group_by("gsis_id"):
+            pid = pid[0] if isinstance(pid, tuple) else pid
+            nm = grp["display_name"][0] or pid
+            # `open` by default: a fragment jump into a collapsed <details> lands on a
+            # summary with nothing under it in several browsers, which reads as a broken
+            # link. Visible content beats tidy.
+            blocks.append(
+                f"<details class='newsitem' id='news-{_esc(pid)}' open><summary>{_esc(nm)} "
+                f"<span class='src'>({grp.height})</span></summary>"
+                f"{_news_block(pid, named)}</details>"
+            )
+        parts.append(
+            f"<p class='muted'>{news.height} archived items resolved to "
+            f"{named['gsis_id'].n_unique()} players. Matching is rules-and-regex first; "
+            f"roughly half of NFL headlines are team or league news with no individual "
+            f"player, so they resolve to nobody by design rather than being dropped.</p>"
+            + "".join(sorted(blocks))
+        )
 
     parts.append("<h2>Beneficiary signals</h2>")
     if bene.height == 0:

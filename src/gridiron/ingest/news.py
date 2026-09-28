@@ -36,10 +36,26 @@ USER_AGENT = "gridiron-ingest/0.1 (+local research tool; keyless public RSS read
 
 # Keyless, public, no signup. Verified 200 with a plain HTTP client (unlike ESPN's
 # scoreboard API, these are static RSS documents, not behind Akamai bot protection).
+# Keyless RSS only, per PROJECT.md's no-keys/no-accounts/no-paid rule. Every entry below
+# was verified returning HTTP 200 with a non-empty feed on 2026-09-24.
+#
+# nfl.com is deliberately absent: its documented RSS path returns 404, and guessing at
+# a replacement is how a silent empty source gets into a pipeline.
+#
+# Twitter/X is ruled out and will stay that way: no free tier since February 2026
+# (pay-per-use, $5/1,000 reads), Nitter received cease-and-desist letters in August 2026
+# and its public instances are offline, third-party APIs need keys and payment, and
+# direct scraping violates X's ToS. All four collide with this project's constraints.
+# The reporting still arrives here -- breaking injury news syndicates into these feeds
+# within minutes, which costs latency that is immaterial before kickoff.
 DEFAULT_FEEDS: dict[str, str] = {
     "espn_nfl": "https://www.espn.com/espn/rss/nfl/news",
     "cbssports_nfl": "https://www.cbssports.com/rss/headlines/nfl/",
     "pft_nbcsports": "https://profootballtalk.nbcsports.com/feed/",
+    "yahoo_nfl": "https://sports.yahoo.com/nfl/rss.xml",
+    # Small feed, but player-transaction focused -- disproportionately the role-change
+    # news this project cares about.
+    "rotowire_nfl": "https://www.rotowire.com/rss/news.php?sport=NFL",
 }
 
 # Content shaped like an instruction to an agent/model, not shaped like news prose.
