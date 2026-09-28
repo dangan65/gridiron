@@ -70,7 +70,11 @@ def load_oos(path) -> pl.DataFrame:
 
 
 def track_record(
-    oos: pl.DataFrame, player_id: str, season: int, played_weeks: set[int] | None = None
+    oos: pl.DataFrame,
+    player_id: str,
+    season: int,
+    played_weeks: set[int] | None = None,
+    live_actuals: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
     """Out-of-sample rows for this player, **restricted to games actually played**.
 
@@ -84,7 +88,46 @@ def track_record(
     out = oos.filter((pl.col("player_id") == player_id) & (pl.col("season") == season))
     if played_weeks is not None:
         out = out.filter(pl.col("week").is_in(sorted(played_weeks)))
+
+    # The stored `actual` is frozen at train time, so a game that finished afterwards is
+    # recorded as 0.0 — indistinguishable from a genuine zero. Measured 2026-09-28: 531
+    # of 981 week-3 rows (54.1%) carried a placeholder zero against a real outcome, and
+    # Justin Jefferson's panel read "projected 77.4, actual 0.0, error -77.4" for a game
+    # in which he caught 2 for 32.
+    #
+    # The prediction is the precious frozen artifact -- it is the out-of-sample evidence.
+    # The outcome is a fact sitting in the warehouse and must be read live, never trusted
+    # from a snapshot. Re-joining here makes the panel correct regardless of when the
+    # model was last trained, which matters because nothing chains train to report.
+    if live_actuals is not None and live_actuals.height:
+        out = (
+            out.drop("actual")
+            .join(live_actuals, on=["player_id", "week", "target"], how="left")
+            .drop_nulls(subset=["actual"])
+        )
     return out.sort(["target", "week"])
+
+
+def load_live_actuals(con, season: int) -> pl.DataFrame:
+    """Realized outcomes for the season, long-form, read fresh from the warehouse."""
+    wide = con.execute(
+        """
+        SELECT player_id, week,
+               COALESCE(rushing_yards, 0.0)   AS rushing_yards,
+               COALESCE(receiving_yards, 0.0) AS receiving_yards,
+               COALESCE(receptions, 0.0)      AS receptions
+        FROM player_stats WHERE season = ? AND season_type = 'REG'
+        """,
+        [season],
+    ).pl()
+    if wide.height == 0:
+        return pl.DataFrame()
+    return wide.unpivot(
+        index=["player_id", "week"],
+        on=["rushing_yards", "receiving_yards", "receptions"],
+        variable_name="target",
+        value_name="actual",
+    ).with_columns(pl.col("actual").cast(pl.Float64))
 
 
 def _trend_arrow(delta: float | None) -> str:

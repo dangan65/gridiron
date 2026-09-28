@@ -326,6 +326,7 @@ def build_report(season: int, week: int, con: duckdb.DuckDBPyConnection, out_pat
 
     # --- per-player panels ---------------------------------------------------------
     oos = pp.load_oos(OOS_PREDICTIONS_PATH)
+    live_actuals = pp.load_live_actuals(con, season)
     # Played-ness is per TEAM-week, not per week. On a Sunday, the Thursday game is
     # complete while thirty teams have not kicked off; treating the whole week as played
     # puts "actual 0.0" against players whose game has not happened. schedules.result is
@@ -359,7 +360,7 @@ def build_report(season: int, week: int, con: duckdb.DuckDBPyConnection, out_pat
     for r in shown.iter_rows(named=True):
         pid = r["player_id"]
         player_played = {w for (w, tm) in played_team_weeks if tm == r["team"]}
-        rec = pp.track_record(oos, pid, season, player_played)
+        rec = pp.track_record(oos, pid, season, player_played, live_actuals)
         has_news = news.height and news.filter(pl.col("gsis_id") == pid).height > 0
         if rec.height == 0 and not has_news and float(r.get("p_active") or 0) < 0.5:
             continue  # nothing to say about him yet

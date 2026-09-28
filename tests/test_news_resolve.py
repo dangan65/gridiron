@@ -297,3 +297,46 @@ def test_shap_drivers_are_ranked_by_absolute_impact():
     ]
     out = pp.render_drivers(drivers)
     assert out.index("big_negative") < out.index("small")
+
+
+def test_track_record_prefers_live_actuals_over_the_frozen_snapshot():
+    """The worst defect the audit found, and it was live on the board.
+
+    `oos_predictions.parquet` freezes `actual` at train time via COALESCE(..., 0), so a
+    game finishing afterwards is stored as 0.0 — indistinguishable from a genuine zero.
+    Measured 2026-09-28: 531 of 981 week-3 rows (54.1%) carried a placeholder zero
+    against a real outcome, and Justin Jefferson's panel showed 'projected 77.4, actual
+    0.0, error -77.4' for a game in which he caught 2 for 32.
+
+    The prediction is the frozen artifact; the outcome is a fact in the warehouse and
+    must be read live. Nothing chains train to report, so the snapshot is stale by
+    default rather than by accident."""
+    from gridiron.report import player_panel as pp
+
+    oos = pl.DataFrame({
+        "season": [2026], "week": [3], "player_id": ["00-1"],
+        "target": ["receiving_yards"], "cond_pred": [77.4],
+        "actual": [0.0],                      # frozen placeholder from train time
+    })
+    live = pl.DataFrame({
+        "player_id": ["00-1"], "week": [3],
+        "target": ["receiving_yards"], "actual": [32.0],   # what really happened
+    })
+    rec = pp.track_record(oos, "00-1", 2026, played_weeks={3}, live_actuals=live)
+    assert rec["actual"].to_list() == [32.0], "stale placeholder served instead of the real outcome"
+
+
+def test_track_record_drops_rows_with_no_live_actual():
+    """A row whose game has no box score yet must vanish, not fall back to the frozen
+    zero — that fallback is exactly what produced the fabricated misses."""
+    from gridiron.report import player_panel as pp
+
+    oos = pl.DataFrame({
+        "season": [2026], "week": [4], "player_id": ["00-1"],
+        "target": ["receiving_yards"], "cond_pred": [70.0], "actual": [0.0],
+    })
+    live = pl.DataFrame({
+        "player_id": ["00-1"], "week": [1],
+        "target": ["receiving_yards"], "actual": [50.0],
+    })
+    assert pp.track_record(oos, "00-1", 2026, played_weeks={4}, live_actuals=live).height == 0

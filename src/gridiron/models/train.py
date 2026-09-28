@@ -156,6 +156,10 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
             # per-player track record on the weekly board needs genuinely
             # out-of-sample predictions, and grading the model on weeks it trained on
             # would be self-marking.
+            # Only games complete at this moment get a usable `actual`; the rest would
+            # be stored as a COALESCE'd 0 and become indistinguishable from a genuine
+            # zero once they finish. The report re-joins live outcomes anyway, but a
+            # persisted file should not contain fabricated ones.
             if True:
                 oos_conditional.append(
                     pl.DataFrame({
