@@ -34,6 +34,27 @@ def _find_active_bin(p_active: dict, group: str, bin_: float) -> dict | None:
     return None
 
 
+def _worst_te_reduction(deciles: list) -> str:
+    """Describe the worst TE cell from the same rows the table above renders.
+
+    This sentence used to be hand-typed ("decile 3: raw -11.3pp to calibrated -8.9pp, a
+    21% reduction") and contradicted the table printed immediately beneath it, which read
+    -9.8pp -> -6.9pp. D-0037's rule applies to a sentence about a number as much as to a
+    verdict: derive it, or do not assert it.
+    """
+    if not deciles:
+        return "not measurable on this pass (no TE cell met the n>=100 floor)"
+    dec, raw, cal = max(deciles, key=lambda d: abs(d[1]["gap"]))
+    raw_gap, cal_gap = raw["gap"], (cal["gap"] if cal else raw["gap"])
+    if abs(raw_gap) < 1e-9:
+        return "not measurable (raw gap is zero)"
+    pct = (abs(raw_gap) - abs(cal_gap)) / abs(raw_gap)
+    return (
+        f"about {pct:.0%} at the worst cell (decile {dec}: raw {raw_gap * 100:+.1f}pp to "
+        f"calibrated {cal_gap * 100:+.1f}pp)"
+    )
+
+
 def build_narrative_sections(result: dict) -> tuple[str, str, str]:
     seasons = result["seasons_scored"]
 
@@ -234,7 +255,7 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
         f"Restricted to the minority of rows where p10 &gt; 0: raw {ts_lines_raw}; <b>calibrated {ts_lines_cal}</b>. "
         "<b>New this pass:</b> calibration did not improve two-sided coverage on any target — it moved every "
         "target 1-4pp further from 80%, worst on rushing_yards (partly, not entirely, attributable to the "
-        "degenerate OTHER group above; receiving_yards and receptions, unaffected by that bug, still moved "
+        "" + ("degenerate calibrator flagged above; " if (prod_flags or wf_flags) else "") + "receiving_yards and receptions still moved "
         "1-2pp the wrong way). Calibration was fit to correct point-probability bias at representative "
         "thresholds, not to preserve or improve interval width — there is no reason it should have helped "
         "coverage, and it measurably did not. <b>Recommendation:</b> report both the naive and two-sided "
@@ -338,10 +359,9 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
             "right, magnitude runs larger here</span> "
             "<b>TE receiving_yards at t=19.5.</b> Phase 4 reported this gap 'roughly halved,' residual "
             f"4-7.5pp. This gate's independent refit: <ul>{rows_html}</ul>"
-            "Calibration clearly helps (every raw gap shrinks), but the reduction here is closer to 20-40% than "
-            "'roughly halved' at the worst cells (decile 3: raw -11.3pp to calibrated -8.9pp, a 21% reduction; "
-            "Phase 4's own walk-forward diagnostics show a larger reduction at the same cell, -11.3pp to "
-            "-7.5pp). Both independently-fit pipelines agree calibration helps and agrees it doesn't fully "
+            f"Calibration clearly helps (every raw gap shrinks), but the reduction here is {_worst_te_reduction(te_recv_t195_deciles)} "
+            "rather than the 'roughly halved' Phase 4 reported. Both independently-fit pipelines agree "
+            "calibration helps and agree it doesn't fully "
             "close the gap; they disagree on the precise magnitude of the improvement, most likely because "
             "each fits its own quantile boosters and its own calibrator pool independently rather than sharing "
             "either. <b>This is the disagreement-is-itself-a-finding case the orchestrator asked for:</b> treat Phase 4's "
@@ -415,7 +435,27 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
     # ================================================================================
     # OPEN FINDINGS
     # ================================================================================
-    open_findings_html = """
+    # D-0037 applied to this block too. It previously asserted a degenerate calibrator
+    # unconditionally, so the shipped report listed one as an open finding in the same
+    # document where the audit section reported the audit clean. A reader met both claims
+    # and had no way to tell which was current.
+    if prod_flags or wf_flags:
+        named = "; ".join(
+            f"<code>{f['target']}</code>/<code>{f['position_group']}</code>"
+            for f in (prod_flags or wf_flags)
+        )
+        degenerate_open_finding = (
+            "<li><b>New this pass, not yet an orchestrator decision:</b> a degenerate calibrator "
+            f"({named}) is reported as a finding, not fixed here — Phase 5 does not edit "
+            "Phase 4's models. Recommendation attached; disposition is the orchestrator's to make.</li>"
+        )
+    else:
+        degenerate_open_finding = (
+            "<li><b>Degenerate-calibrator audit:</b> clean this pass — no open finding. "
+            "The check remains a standing part of this gate (D-0034).</li>"
+        )
+
+    open_findings_html = f"""
 <ul>
 <li><b>orchestrator ruling, 2026-09-21</b> — Phase 5's first pass measured the raw composed probability while Phase 4
 had already added a position-group calibration layer to <code>Predictor.predict_over</code>; production served
@@ -431,9 +471,7 @@ found in Phase 4 review and reopened in Phase 2; re-confirmed fresh in this phas
 confirmed above, not merely taken on claim.</li>
 <li><b>D-0033</b> (Phase 4): low-threshold receptions under-prediction, ruled a stage-two shape property —
 independently re-measured above with a position split; TE residual confirmed still material post-calibration.</li>
-<li><b>New this pass, not yet an orchestrator decision:</b> the degenerate <code>rushing_yards</code>/<code>OTHER</code>
-calibrator (see "where this is weakest") is reported as a finding, not fixed here — Phase 5 does not edit
-Phase 4's models. Recommendation attached; disposition is the orchestrator's to make.</li>
+{degenerate_open_finding}
 <li><b>D-0021's beneficiary causal-control gap</b> was closed by D-0026's controlled-uplift fix, carried here
 as a standing structural caveat, not declared fully resolved by this phase.</li>
 </ul>
