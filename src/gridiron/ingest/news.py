@@ -56,6 +56,12 @@ DEFAULT_FEEDS: dict[str, str] = {
     # Small feed, but player-transaction focused -- disproportionately the role-change
     # news this project cares about.
     "rotowire_nfl": "https://www.rotowire.com/rss/news.php?sport=NFL",
+    # Added 2026-10-08. Every entry below was verified returning a non-empty feed on
+    # that date; nine other candidates were tried and dropped rather than guessed at
+    # (nfl.com, The Athletic, SI, Fox, Bleacher Report, SB Nation, NBC Edge, USA Today
+    # and the CBS fantasy feed all 404'd, 402'd or returned zero entries).
+    "profootballrumors": "https://www.profootballrumors.com/feed",
+    "espn_fantasy": "https://www.espn.com/espn/rss/fantasy/news",
 }
 
 # Content shaped like an instruction to an agent/model, not shaped like news prose.

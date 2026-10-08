@@ -346,6 +346,80 @@ def report(
 
 
 @app.command()
+def rankings(refresh: bool = typer.Option(True, help="Re-pull even if today is archived")) -> None:
+    """Pull expert consensus rankings (ECR) into the date-stamped archive.
+
+    Display and decision support only -- never a trained feature (D-0006 applies as it
+    does to news). See ingest/rankings.py.
+    """
+    from gridiron.ingest import rankings as rk
+
+    try:
+        wrote = rk.ingest_rankings(refresh=refresh)
+    except rk.RankingsUnavailable as exc:
+        typer.echo(f"rankings unavailable: {exc}")
+        raise typer.Exit(code=1) from None
+    for date, n in sorted(wrote.items()):
+        typer.echo(f"  {date}: {n} players")
+    typer.echo("done.")
+
+
+@app.command()
+def waivers(
+    season: int = typer.Option(..., help="Season, e.g. 2026"),
+    week: int = typer.Option(..., help="Week to project"),
+    platform: str | None = typer.Option(None, help="espn/cbs — excludes your own roster"),
+    team: str | None = typer.Option(None, help="Your team name, if the league has several"),
+    owned_below: float = typer.Option(60.0, help="Roster %% at or below which to treat as available"),
+    top: int = typer.Option(25, help="How many to show"),
+) -> None:
+    """Waiver Central: available players ranked by this model, versus expert consensus."""
+    from gridiron.fantasy import board as fantasy_board
+    from gridiron.fantasy import waivers as wv
+    from gridiron.ingest import warehouse as wh
+    from gridiron.models.distribution import Predictor
+
+    con = wh.open_warehouse()
+    try:
+        mine: set[str] = set()
+        if platform:
+            mapped, reason = fantasy_board.load_roster(platform, con, season, team)
+            if mapped is None:
+                typer.echo(f"note: {platform} unavailable — {reason}")
+                typer.echo("      showing all available players, including any you already roster.\n")
+            else:
+                mine = set(mapped.gsis_ids)
+                typer.echo(f"excluding {len(mine)} players already on {mapped.team_name}\n")
+        table, notes = wv.build(con, season, week, Predictor.load(),
+                                rostered_gsis=mine or None,
+                                available_below=owned_below, top_n=top)
+    finally:
+        con.close()
+
+    for n in notes:
+        typer.echo(f"note: {n}")
+    if table.height == 0:
+        raise typer.Exit(code=1)
+
+    typer.echo(f"\n  {'player':22}{'pos':4}{'matchup':12}{'proj':>6}{'own%':>7}{'ECR':>8}{'grade':>7}{'edge':>7}")
+    for r in table.iter_rows(named=True):
+        edge = r["edge_vs_consensus"]
+        own = r["player_owned_avg"]
+        typer.echo(
+            f"  {str(r['display_name'])[:22]:22}{str(r['position'] or ''):4}"
+            f"{str(r['team'])+' v '+str(r['opponent_team'] or ''):12}"
+            f"{r['model_pts']:>6.1f}"
+            f"{(f'{own:.0f}' if own is not None else '-'):>7}"
+            f"{(str(r['pos_rank']) if r['pos_rank'] else '-'):>8}"
+            f"{(str(r['start_sit_grade']) if r['start_sit_grade'] else '-'):>7}"
+            f"{(f'{edge:+.0f}' if edge is not None else '-'):>7}"
+        )
+    typer.echo("\n  edge = expert rank minus model rank among these players. Positive means")
+    typer.echo("  this model likes him more than consensus does — the only kind of claim")
+    typer.echo("  that can beat the room, since consensus favourites are already rostered.")
+
+
+@app.command()
 def fantasy(
     platform: str = typer.Option(..., help="espn or cbs"),
     season: int = typer.Option(..., help="Season, e.g. 2026"),

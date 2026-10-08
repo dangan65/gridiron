@@ -35,6 +35,26 @@ def normalize_name(name: str | None) -> str:
     return " ".join(p for p in s.split() if p not in _SUFFIXES)
 
 
+def match_key(name: str | None) -> str:
+    """A punctuation-free, space-free key for joining a player across data sources.
+
+    ``normalize_name`` replaces punctuation with a space, which is right for finding a
+    name inside prose but wrong for joining two catalogues that disagree about
+    punctuation. The expert-rankings feed strips it entirely in its own source data —
+    ``JaMarr Chase``, ``DAndre Swift``, ``TJ Hockenson``, ``Amon-Ra St Brown`` — so
+    ``"Ja'Marr Chase"`` normalised to ``"ja marr chase"`` and never matched ``"jamarr
+    chase"``.
+
+    The cost of that miss was not cosmetic: unmatched players carried a null roster
+    percentage, which Waiver Central read as "available", and Ja'Marr Chase appeared as
+    a waiver pickup.
+
+    Collapsing to alphanumerics only makes both sides agree regardless of how either
+    spells the punctuation.
+    """
+    return re.sub(r"[^a-z0-9]", "", normalize_name(name))
+
+
 def normalize_team(team: str | None) -> str:
     t = (team or "").upper().strip()
     return _TEAM_FIXUPS.get(t, t)

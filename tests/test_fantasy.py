@@ -231,3 +231,35 @@ def test_board_rejects_a_season_mismatch(monkeypatch, tmp_path):
     mapped, reason = board.load_roster("espn", con=None, season=2026)
     assert mapped is None
     assert "2025" in reason and "2026" in reason
+
+
+# --- cross-source join key ------------------------------------------------------------
+
+
+def test_match_key_survives_punctuation_disagreement_between_sources():
+    """Regression with a real cost. The expert-rankings feed strips punctuation in its
+    own source data -- 'JaMarr Chase', 'DAndre Swift', 'TJ Hockenson', 'Amon-Ra St
+    Brown'. normalize_name replaces punctuation with a SPACE, so "Ja'Marr Chase" became
+    "ja marr chase" and never matched "jamarr chase".
+
+    The miss was not cosmetic: unmatched players carried a null roster percentage, which
+    Waiver Central read as "available", and Ja'Marr Chase was offered as a waiver
+    pickup."""
+    from gridiron.fantasy.roster import match_key
+
+    pairs = [
+        ("Ja'Marr Chase", "JaMarr Chase"),
+        ("D'Andre Swift", "DAndre Swift"),
+        ("T.J. Hockenson", "TJ Hockenson"),
+        ("Amon-Ra St. Brown", "Amon-Ra St Brown"),
+        ("Jaxon Smith-Njigba", "Jaxon Smith Njigba"),
+    ]
+    for ours, theirs in pairs:
+        assert match_key(ours) == match_key(theirs), f"{ours!r} != {theirs!r}"
+
+
+def test_match_key_still_separates_genuinely_different_players():
+    from gridiron.fantasy.roster import match_key
+
+    assert match_key("Chase Brown") != match_key("Ja'Marr Chase")
+    assert match_key("Michael Wilson") != match_key("Michael Williams")
