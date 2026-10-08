@@ -160,8 +160,22 @@ there.
 
 ## Hard rules
 
-- **No API keys. No accounts. No signups. No quota'd free tiers.** There is no `.env`
-  for credentials in this project. Posted lines are entered by hand.
+- **No paid data vendors, no quota'd free tiers, no hosted services.** No SportsData.io,
+  no odds API, no tracking or hosting subscription. The pipeline runs on free, public,
+  local data and nothing is billed. Posted lines, if ever used, are entered by hand.
+  *(Clarified 2026-10-08 — the earlier wording was "no API keys, no accounts, no
+  signups", which read as a ban on the user's own logins too and caused a fantasy-league
+  integration to be refused unnecessarily. See D-0051.)*
+- **The user's own account credentials ARE permitted** — e.g. ESPN fantasy session
+  cookies, Yahoo OAuth — for reading the user's own data. They are not a data purchase.
+  Handling rules, which are not optional:
+  - Credentials live in `.secrets/` (gitignored) or the environment. **Never** in the
+    repo, never in a committed file, never in a Parquet cache, never echoed to a log or
+    a generated report.
+  - The user writes them; a agent never asks the user to paste a credential into
+    conversation, because the transcript is retained.
+  - A missing credential degrades to "that source is unavailable", never to a crash and
+    never to a silent empty.
 - **No paid or hosted LLM calls in the pipeline.** Rules and regex first. A local model
   through Ollama is permitted for fuzzy text; the pipeline must keep working without it.
 - **Calibration is the gate.** If the p10–p90 band does not cover ~80% of outcomes, and

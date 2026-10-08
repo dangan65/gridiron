@@ -1452,3 +1452,49 @@ reverses on the serve population is not a weaker result — it is the opposite r
 Three tests now exist because three distinct blind spots have each shipped a defect. Each
 was added after the previous set proved insufficient, which is the honest reason to
 believe a fourth will eventually be needed.
+
+---
+
+## D-0051 — The credentials rule meant "no paid vendors", not "no user logins"
+
+**Date:** 2026-10-08 · **Type:** rule clarification by the user
+
+PROJECT.md read: *"No API keys. No accounts. No signups. No quota'd free tiers. There is no
+`.env` for credentials in this project."*
+
+I read that as a blanket ban and **refused a fantasy-league integration on it**, telling
+the user that connecting a private ESPN league would require session cookies and therefore
+violate their own rule. The user corrected me: the rule was about **paid API/data keys,
+tracking and hosting** — not about using their own fantasy login to read their own roster.
+
+**Ruling, as clarified:**
+
+- **Still forbidden:** paid data vendors, odds APIs, quota'd free tiers, hosted or billed
+  services of any kind. Nothing about this project costs money or depends on a vendor
+  relationship.
+- **Permitted:** the user's own account credentials, for reading the user's own data.
+  An ESPN session cookie is a login, not a data purchase.
+
+**Handling rules, recorded because this is the project's first credential of any kind:**
+
+- Credentials live in `.secrets/` (now gitignored and verified) or the environment. Never
+  in the repo, a committed file, a Parquet cache, a log line, or a generated report.
+- **A agent never asks the user to paste a credential into conversation** — the
+  transcript is retained. The user writes the file themselves; `.secrets/README.md`
+  explains how.
+- A missing credential degrades to "that source is unavailable", never a crash and never
+  a silent empty.
+
+**Why this earns an entry rather than a quiet edit.** The wording cost a real refusal, and
+it would have cost the same refusal every future session — the ban on credentials is one
+of the first things PROJECT.md states and every agent reads it. The general lesson is
+that a rule written as an absolute ("no accounts") to express a narrower intent ("nothing
+paid") will be enforced as the absolute, by me and by every agent dispatched after me.
+
+Feasibility, verified before asking:
+
+| platform | works | note |
+|---|---|---|
+| Sleeper | yes, **no credential at all** | read API is public; `gsis_id` only 19.3% populated, so match on name+team — 439/469 = **93.6%** of our roster |
+| ESPN private | yes, with `espn_s2` + `SWID` | now permitted under this ruling |
+| Yahoo | yes, with OAuth | heavier setup; only if that is where the league lives |

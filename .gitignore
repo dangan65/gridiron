@@ -28,3 +28,9 @@ models/*.json
 
 # OS
 .DS_Store
+
+# Account credentials — the user's own fantasy logins (D-0051). Never committed.
+# ESPN session cookies grant access to the user's whole ESPN account, so this is a
+# hard exclusion, not a tidiness preference.
+.secrets/
+*.secret

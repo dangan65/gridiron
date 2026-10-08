@@ -346,6 +346,62 @@ def report(
 
 
 @app.command()
+def fantasy(
+    platform: str = typer.Option(..., help="espn or cbs"),
+    season: int = typer.Option(..., help="Season, e.g. 2026"),
+    week: int = typer.Option(..., help="Week to project"),
+    team: str | None = typer.Option(None, help="Your team name; omit if the league has one team"),
+) -> None:
+    """Read your own fantasy roster and project it. READ-ONLY — never writes to the league.
+
+    Credentials come from .secrets/<platform>.json (gitignored) or GRIDIRON_<PLATFORM>_*
+    environment variables, and are never printed. See .secrets/README.md.
+    """
+    from gridiron.fantasy import board as fantasy_board
+    from gridiron.ingest import warehouse as wh
+    from gridiron.models.distribution import Predictor
+
+    con = wh.open_warehouse()
+    try:
+        mapped, reason = fantasy_board.load_roster(platform, con, season, team)
+        if mapped is None:
+            typer.echo(f"{platform}: unavailable — {reason}")
+            raise typer.Exit(code=1)
+        features = con.execute(
+            "SELECT * FROM features WHERE season = ? AND week = ?", [season, week]
+        ).pl()
+        if features.height == 0:
+            typer.echo(f"no feature rows for {season} week {week} — run `gridiron features` first")
+            raise typer.Exit(code=1)
+        proj = fantasy_board.project_roster(mapped, features, Predictor.load())
+    finally:
+        con.close()
+
+    typer.echo(f"\n{mapped.team_name} ({platform})  —  {season} week {week}")
+    typer.echo(f"matched {len(mapped.matched)}/{len(mapped.matched) + len(mapped.unmatched)} "
+               f"roster players ({mapped.match_rate:.0%})\n")
+    if proj.height:
+        hdr = f"  {'player':22}{'pos':4}{'slot':6}{'matchup':12}{'rec yd':>7}{'rush yd':>8}{'rec':>6}{'P(act)':>8}"
+        typer.echo(hdr)
+        names = con_names = None
+        for r in proj.sort("receiving_yards", descending=True).iter_rows(named=True):
+            pid = r["player_id"]
+            nm = next((m["name"] for m in mapped.matched if m["gsis_id"] == pid), pid)
+            typer.echo(
+                f"  {str(nm)[:22]:22}{str(r['position'] or ''):4}{str(r['slot'] or ''):6}"
+                f"{str(r['team'])+' v '+str(r['opponent_team']):12}"
+                f"{r['receiving_yards']:>7.1f}{r['rushing_yards']:>8.1f}"
+                f"{r['receptions']:>6.1f}{float(r['p_active']):>8.2f}"
+            )
+    # Unmatched players are named, never silently dropped -- a quietly missing starter
+    # reads as "the model has no opinion on him".
+    if mapped.unmatched:
+        typer.echo(f"\n  unmatched ({len(mapped.unmatched)}) — no projection available:")
+        for u in mapped.unmatched:
+            typer.echo(f"    {u.get('name')} ({u.get('team') or '?'} {u.get('position') or '?'})")
+
+
+@app.command()
 def weekly(season: int | None = typer.Option(None)) -> None:
     _stub("weekly", "Phase 7 (report + weekly loop)")
 
