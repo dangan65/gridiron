@@ -56,14 +56,17 @@ jobs:
           key: nflverse-${{ github.run_id }}
           restore-keys: nflverse-
 
+      # Pinned: the runner's newest Python is past what numba (via shap) supports.
       - uses: astral-sh/setup-uv@v6
         with:
+          python-version: "3.12"
           enable-cache: true
 
       - name: Install
         run: uv sync --locked
 
       - name: Build the board
+        id: build
         env:
           GRIDIRON_ESPN_LEAGUE_ID: ${{ secrets.GRIDIRON_ESPN_LEAGUE_ID }}
           GRIDIRON_ESPN_TEAM_ID: ${{ secrets.GRIDIRON_ESPN_TEAM_ID }}
@@ -72,8 +75,9 @@ jobs:
           GRIDIRON_ESPN_SWID: ${{ secrets.GRIDIRON_ESPN_SWID }}
         run: uv run gridiron weekly
 
+      # Saved even when the build fails, so a partial pull is not repeated.
       - name: Save nflverse cache
-        if: always()
+        if: always() && steps.build.outcome != 'skipped'
         uses: actions/cache/save@v4
         with:
           path: data/raw/nflverse
