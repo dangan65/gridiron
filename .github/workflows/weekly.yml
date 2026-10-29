@@ -1,0 +1,101 @@
+# Scheduled `gridiron weekly`: re-pull the current season + news, rebuild signals and
+# features, build the board. Never retrains — it serves the validated models kept on the
+# `board-state` branch.
+#
+# State that must outlive a run lives on the `board-state` branch (not main, whose
+# .gitignore excludes data/ and models/ on purpose):
+#   models/                               the served, calibrated models
+#   data/derived/forward_log.parquet      the forward test — append-only, never rebuildable
+#   data/derived/oos_predictions.parquet  walk-forward backtest track record
+#   data/raw/news/, data/raw/rankings/    date-stamped archives; RSS feeds only hold recent items
+#   reports/week.html                     the latest board
+# The raw nflverse cache (~350 MB) is re-pullable, so it rides in actions/cache instead.
+#
+# Fantasy credentials come from repository secrets as GRIDIRON_ESPN_* environment
+# variables (fantasy/credentials.py). Missing secrets make the league "unavailable" on the
+# board, never a failed run.
+name: weekly board
+
+on:
+  schedule:
+    - cron: "0 12 * * *" # daily, 12:00 UTC — catches Friday's injury report by Saturday morning
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: weekly-board
+  cancel-in-progress: false
+
+jobs:
+  board:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore state branch
+        uses: actions/checkout@v4
+        with:
+          ref: board-state
+          path: _state
+
+      - name: Copy state into place
+        run: |
+          mkdir -p data/derived data/raw models
+          cp -R _state/models/. models/
+          cp _state/data/derived/*.parquet data/derived/
+          cp -R _state/data/raw/news data/raw/
+          cp -R _state/data/raw/rankings data/raw/
+
+      - name: Restore nflverse cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data/raw/nflverse
+          key: nflverse-${{ github.run_id }}
+          restore-keys: nflverse-
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Build the board
+        env:
+          GRIDIRON_ESPN_LEAGUE_ID: ${{ secrets.GRIDIRON_ESPN_LEAGUE_ID }}
+          GRIDIRON_ESPN_TEAM_ID: ${{ secrets.GRIDIRON_ESPN_TEAM_ID }}
+          GRIDIRON_ESPN_SEASON: ${{ secrets.GRIDIRON_ESPN_SEASON }}
+          GRIDIRON_ESPN_ESPN_S2: ${{ secrets.GRIDIRON_ESPN_ESPN_S2 }}
+          GRIDIRON_ESPN_SWID: ${{ secrets.GRIDIRON_ESPN_SWID }}
+        run: uv run gridiron weekly
+
+      - name: Save nflverse cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data/raw/nflverse
+          key: nflverse-${{ github.run_id }}
+
+      - name: Upload board
+        uses: actions/upload-artifact@v4
+        with:
+          name: week-board
+          path: reports/week.html
+          retention-days: 30
+
+      - name: Commit state
+        run: |
+          mkdir -p _state/data/derived _state/data/raw _state/reports
+          cp data/derived/forward_log.parquet data/derived/oos_predictions.parquet _state/data/derived/
+          rm -rf _state/data/raw/news _state/data/raw/rankings
+          cp -R data/raw/news data/raw/rankings _state/data/raw/
+          cp reports/week.html _state/reports/
+          cd _state
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git diff --cached --quiet || git commit -m "Board $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push origin board-state
