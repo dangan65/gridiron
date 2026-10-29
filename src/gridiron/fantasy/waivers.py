@@ -26,6 +26,8 @@ what ``edge_vs_consensus`` is for.
 
 from __future__ import annotations
 
+from datetime import date
+
 import duckdb
 import polars as pl
 
@@ -58,6 +60,8 @@ def build(
     rostered_gsis: set[str] | None = None,
     available_below: float = DEFAULT_AVAILABLE_BELOW,
     top_n: int = 50,
+    rules=None,
+    td_coefs: dict | None = None,
 ) -> tuple[pl.DataFrame, list[str]]:
     """Rank plausibly-available players by this model's projection.
 
@@ -81,15 +85,40 @@ def build(
             "no expert consensus archived — run `gridiron rankings` to pull it. "
             "Ranking proceeds on model projection alone, with no consensus comparison."
         )
+    else:
+        # The newest scrape is used whatever its age; say how old it is (AUDIT.md E15).
+        scraped = str(cons["scrape_date"].max())
+        notes.append(f"expert consensus as scraped {scraped}")
+        try:
+            age = (date.today() - date.fromisoformat(scraped[:10])).days
+            if age > 6:
+                notes.append(f"consensus is {age} days old — run `gridiron rankings` for this week's")
+        except ValueError:
+            notes.append("consensus scrape date unreadable — its age is unknown")
 
-    # Model projections: conditional (A0), three targets on one half-PPR scale purely so
+    # Model projections: E[X | he plays], three targets on one half-PPR scale purely so
     # a WR and an RB can be compared in one list.
     proj = feats.with_columns([
-        pl.Series(t, predictor.predict_conditional_mean(feats, t)) for t in _PTS
+        pl.Series(t, predictor.predict_active_mean(feats, t)) for t in _PTS
     ])
-    proj = proj.with_columns(
-        sum(pl.col(t) * w for t, w in _PTS.items()).alias("model_pts")
-    )
+    # Scored with the league's own rules when given (scoring.py), else the fixed
+    # half-PPR yards/receptions scale above. TDs only when an estimate is supplied, and
+    # that estimate is unvalidated (td_estimate.py).
+    if rules is not None:
+        p = rules.points
+        weights = {"receiving_yards": p["rec_yd"], "rushing_yards": p["rush_yd"], "receptions": p["reception"]}
+        notes.append(f"scoring: {rules.label()}")
+    else:
+        weights = dict(_PTS)
+        notes.append("scoring: fixed half-PPR scale for yards and receptions only (no league connected)")
+    pts = sum(pl.col(t) * w for t, w in weights.items())
+    if td_coefs and rules is not None:
+        from gridiron.fantasy import td_estimate
+
+        proj = proj.with_columns(pl.Series("td_est", td_estimate.estimate(td_coefs, proj)))
+        pts = pts + pl.col("td_est") * (0.5 * (rules.points["rush_td"] + rules.points["rec_td"]))
+        notes.append(f"includes {td_estimate.LABEL}")
+    proj = proj.with_columns(pts.alias("model_pts"))
 
     if cons.height:
         proj = proj.with_columns([

@@ -1,22 +1,27 @@
 """Per-player detail: track record, usage, why the projection, and a summary.
 
-## Why the track record is out-of-sample only
+## What the track record grades (AUDIT.md M1/E2/E4/E8, 2026-10-15)
 
-The panel shows what the model said **before** each game, from a fit that never saw that
-season — read from ``data/derived/oos_predictions.parquet``, written by ``gridiron
-train``. Using the current model's own numbers for weeks it trained on would be
-self-marking, and those rows would flatter it by construction while reading exactly like
-a track record. So the table is sparse early in a season and grows a row every week.
+Two sources, never mixed, always labelled:
 
-This is PROJECT.md's rule applied per player: a tool asking you to depart from a number
-should show how often that has worked.
+- **Forward log** (preferred) — ``data/derived/forward_log.parquet``, appended by
+  ``gridiron report`` for every player whose game had not kicked off when the board was
+  built. This is what the *served* model said before the game: the genuine forward test.
+- **Walk-forward backtest** (fallback) — ``data/derived/oos_predictions.parquet``,
+  written by ``gridiron train``: what a fit on strictly earlier seasons said. Honest out
+  of sample, but a different model from the one serving the board, and retroactive.
+
+The prediction graded is ``E[X | he plays]`` (``active_pred``), against the realized
+outcome read live from the warehouse, for weeks he recorded a stat line. A week he did
+not play is not a miss. Before 2026-10-15 the panel graded ``E[X | 3+ touches]`` against
+every week including low-usage ones (43% of 2026 rows), and averaged the miss across
+targets with different units (yards and catches), understating WR misses ~2.6x.
 
 ## Why the summary is generated, not written by a model
 
 PROJECT.md forbids paid or hosted LLM calls in the pipeline and requires it to work
-without a local model. The summary is therefore assembled from the same numbers shown
-beside it — deterministic, reproducible, and incapable of inventing a detail. Where
-Ollama is available it may rephrase; it may never add a fact.
+without a local model. The summary is assembled from the same numbers shown beside it —
+deterministic, reproducible, and incapable of inventing a detail.
 """
 
 from __future__ import annotations
@@ -37,8 +42,10 @@ def _esc(x: object) -> str:
     return html.escape(str(x))
 
 
-#: Columns the track record cannot be built without.
-_REQUIRED_OOS_COLUMNS = {"season", "week", "player_id", "target", "cond_pred", "actual"}
+#: Columns the track record cannot be built without. ``active_pred`` (E[X | he plays])
+#: is preferred; files written before 2026-10-15 carry only ``cond_pred``.
+_REQUIRED_OOS_COLUMNS = {"season", "week", "player_id", "target"}
+_PRED_COLUMNS = ("active_pred", "cond_pred")
 
 
 class OOSSchemaError(RuntimeError):
@@ -61,6 +68,8 @@ def load_oos(path) -> pl.DataFrame:
     if df.height == 0:
         return df
     missing = _REQUIRED_OOS_COLUMNS - set(df.columns)
+    if not any(c in df.columns for c in _PRED_COLUMNS):
+        missing = missing | {"active_pred"}
     if missing:
         raise OOSSchemaError(
             f"{path} is missing {sorted(missing)} — re-run `gridiron train` to rewrite it. "
@@ -76,35 +85,24 @@ def track_record(
     played_weeks: set[int] | None = None,
     live_actuals: pl.DataFrame | None = None,
 ) -> pl.DataFrame:
-    """Out-of-sample rows for this player, **restricted to games actually played**.
+    """Rows ``(target, week, pred, actual)`` for this player's **completed** games.
 
-    ``played_weeks`` is not optional in spirit. Without it the table happily shows an
-    unplayed week as ``projected 84.5, actual 0.0, error -84.5`` — which reads as a
-    catastrophic miss when the game has simply not kicked off, and drags the summary's
-    average error with it. An upcoming week has no outcome; it is not a zero.
+    ``played_weeks`` drops games not yet final. The outcome always comes from
+    ``live_actuals`` (read fresh from the warehouse); the stored ``actual`` in an
+    artifact is never used — it was frozen at write time, and with no live outcomes the
+    answer is "no record", not the frozen value (the d22a0e8 bug, re-opened by an empty
+    frame — AUDIT.md E4). A week with no stat line (inactive) is dropped, not scored.
     """
-    if oos.height == 0:
+    if oos.height == 0 or live_actuals is None or live_actuals.height == 0:
         return pl.DataFrame()
+    pred_col = next(c for c in _PRED_COLUMNS if c in oos.columns)
     out = oos.filter((pl.col("player_id") == player_id) & (pl.col("season") == season))
     if played_weeks is not None:
         out = out.filter(pl.col("week").is_in(sorted(played_weeks)))
-
-    # The stored `actual` is frozen at train time, so a game that finished afterwards is
-    # recorded as 0.0 — indistinguishable from a genuine zero. Measured 2026-09-28: 531
-    # of 981 week-3 rows (54.1%) carried a placeholder zero against a real outcome, and
-    # Justin Jefferson's panel read "projected 77.4, actual 0.0, error -77.4" for a game
-    # in which he caught 2 for 32.
-    #
-    # The prediction is the precious frozen artifact -- it is the out-of-sample evidence.
-    # The outcome is a fact sitting in the warehouse and must be read live, never trusted
-    # from a snapshot. Re-joining here makes the panel correct regardless of when the
-    # model was last trained, which matters because nothing chains train to report.
-    if live_actuals is not None and live_actuals.height:
-        out = (
-            out.drop("actual")
-            .join(live_actuals, on=["player_id", "week", "target"], how="left")
-            .drop_nulls(subset=["actual"])
-        )
+    out = (
+        out.select(["player_id", "week", "target", pl.col(pred_col).alias("pred")])
+        .join(live_actuals, on=["player_id", "week", "target"], how="inner")
+    )
     return out.sort(["target", "week"])
 
 
@@ -202,13 +200,19 @@ def generate_summary(row: dict, record: pl.DataFrame) -> str:
         parts.append(f"Listed <b>{_esc(status)}</b> on the injury report.")
 
     if record.height:
-        errs = (record["cond_pred"] - record["actual"]).abs()
-        parts.append(
-            f"Across {record.height} out-of-sample week(s) the model has missed by "
-            f"{errs.mean():.1f} on average."
+        n_weeks = record["week"].n_unique()
+        per_target = (
+            record.with_columns((pl.col("pred") - pl.col("actual")).abs().alias("_err"))
+            .group_by("target").agg(pl.col("_err").mean())
+            .sort("target")
         )
+        misses = ", ".join(
+            f"{_TARGET_LABEL.get(r['target'], r['target'])} {r['_err']:.1f}"
+            for r in per_target.iter_rows(named=True)
+        )
+        parts.append(f"Across {n_weeks} graded week(s), average miss if he plays: {misses}.")
     else:
-        parts.append("No out-of-sample track record yet this season.")
+        parts.append("No graded weeks yet this season.")
 
     return f"<b>{_esc(name)}.</b> " + " ".join(parts)
 
@@ -216,13 +220,12 @@ def generate_summary(row: dict, record: pl.DataFrame) -> str:
 def render_track_record(record: pl.DataFrame) -> str:
     if record.height == 0:
         return (
-            "<p class='muted'>No out-of-sample weeks yet. This table fills in as the "
-            "season runs — it only ever shows weeks the model predicted <i>before</i> "
-            "the game, from a fit that never saw them.</p>"
+            "<p class='muted'>No graded weeks yet. This table fills in as games finish — "
+            "it only ever shows predictions made <i>before</i> the game.</p>"
         )
     rows = []
     for r in record.iter_rows(named=True):
-        pred, actual = float(r["cond_pred"]), float(r["actual"])
+        pred, actual = float(r["pred"]), float(r["actual"])
         err = actual - pred
         cls = "gap-ok" if abs(err) <= max(0.15 * max(pred, 1), 1) else "gap-warn"
         rows.append(
@@ -231,7 +234,7 @@ def render_track_record(record: pl.DataFrame) -> str:
             f"<td class='{cls}'>{err:+.1f}</td></tr>"
         )
     return (
-        "<table><thead><tr><th>Target</th><th>Wk</th><th>Projected</th>"
+        "<table><thead><tr><th>Target</th><th>Wk</th><th>If he plays</th>"
         "<th>Actual</th><th>Error</th></tr></thead>"
         f"<tbody>{''.join(rows)}</tbody></table>"
     )

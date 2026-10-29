@@ -147,3 +147,48 @@ def test_ingest_all_is_idempotent_for_a_single_season() -> None:
     second = nv.ingest_all([CACHED_SEASON])
     assert first["tables"] == second["tables"]
     assert first["snap_crosswalk_rate"] == second["snap_crosswalk_rate"]
+
+
+# --- AUDIT.md H6 / F2: the live season re-pulls; --refresh means the network -----------
+
+
+def _fake_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(nv, "RAW_DIR", tmp_path)
+    (tmp_path / "schedules").mkdir()
+    old = pl.DataFrame({"season": [2026], "week": [1], "result": [None]})
+    old.write_parquet(tmp_path / "schedules" / "2026.parquet")
+    pl.DataFrame({"season": [2024], "week": [1], "result": [3]}).write_parquet(tmp_path / "schedules" / "2024.parquet")
+    # a Phase-0 flat snapshot covering 2024 with a different value
+    pl.DataFrame({"season": [2024], "week": [1], "result": [99]}).write_parquet(tmp_path / "schedules.parquet")
+    calls: list[list[int]] = []
+
+    def fetch(seasons):
+        calls.append(list(seasons))
+        return pl.DataFrame({"season": seasons, "week": [1] * len(seasons), "result": [7] * len(seasons)})
+
+    monkeypatch.setattr(nv, "current_nfl_season", lambda today=None: 2026)
+    return calls, fetch
+
+
+def test_current_season_is_always_re_pulled(tmp_path, monkeypatch) -> None:
+    calls, fetch = _fake_cache(tmp_path, monkeypatch)
+    df = nv._load_season_partitioned("schedules", [2024, 2026], fetch, refresh=False)
+    assert calls == [[2026]], "the live season must be re-pulled; a finished, cached one must not"
+    assert df.filter(pl.col("season") == 2026)["result"].to_list() == [7]
+
+
+def test_refresh_pulls_from_the_network_not_the_phase0_snapshot(tmp_path, monkeypatch) -> None:
+    calls, fetch = _fake_cache(tmp_path, monkeypatch)
+    df = nv._load_season_partitioned("schedules", [2024], fetch, refresh=True)
+    assert calls == [[2024]]
+    assert df["result"].to_list() == [7], "--refresh served the stale flat snapshot"
+
+
+def test_failed_live_re_pull_serves_the_cache_instead_of_crashing(tmp_path, monkeypatch) -> None:
+    _calls, _ = _fake_cache(tmp_path, monkeypatch)
+
+    def broken(seasons):
+        raise ValueError("upstream schema changed")
+
+    df = nv._load_season_partitioned("schedules", [2026], broken, refresh=False)
+    assert df.height == 1

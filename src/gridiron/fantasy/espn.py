@@ -15,7 +15,7 @@ import logging
 
 import httpx
 
-from gridiron.fantasy.credentials import Credentials, CredentialsUnavailable
+from gridiron.fantasy.credentials import Credentials
 
 logger = logging.getLogger("gridiron.fantasy.espn")
 
@@ -23,9 +23,9 @@ BASE = "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons"
 
 #: ESPN lineupSlotId -> readable slot. 20 = bench, 21 = IR.
 _SLOTS = {
-    0: "QB", 2: "RB", 4: "WR", 6: "TE", 16: "D/ST", 17: "K",
+    0: "QB", 2: "RB", 3: "RB/WR", 4: "WR", 5: "WR/TE", 6: "TE", 7: "OP", 16: "D/ST", 17: "K",
     20: "BE", 21: "IR", 23: "FLEX",
-}
+}  # 3/5/7 (RB/WR, WR/TE, OP superflex) from the community mapping — unverified live
 _POS = {1: "QB", 2: "RB", 3: "WR", 4: "TE", 5: "K", 16: "D/ST"}
 
 
@@ -110,6 +110,14 @@ def fetch_rosters(creds: Credentials, timeout: float = 25.0) -> list[dict]:
             })
         out.append({"team_id": t.get("id"), "team_name": name, "players": players})
 
+    # A schema change (a renamed `roster` key) used to yield every team with 0 players
+    # and no error — "you have no players", the silent empty PROJECT.md forbids
+    # (AUDIT.md E10). A real league in season never has every roster empty.
+    if out and all(not t["players"] for t in out):
+        raise ESPNUnavailable(
+            "every team came back with an empty roster — ESPN's response format has "
+            "probably changed (no 'roster.entries' found)."
+        )
     logger.info("espn: read %d teams, %d players", len(out), sum(len(t["players"]) for t in out))
     return out
 
@@ -120,6 +128,17 @@ def fetch_my_roster(creds: Credentials, team_name: str | None = None) -> dict:
     somebody else's squad.
     """
     teams = fetch_rosters(creds)
+    # A team can be named by its ESPN id (the teamId= in the league URL), from --team or
+    # from "team_id" in .secrets/espn.json — names change, ids do not.
+    team_id = team_name if (team_name and team_name.strip().isdigit()) else creds.secrets.get("team_id")
+    if team_id is not None and str(team_id).strip().isdigit():
+        for t in teams:
+            if str(t.get("team_id")) == str(team_id).strip():
+                return t
+        raise ESPNUnavailable(
+            f"No team with id {team_id} in this league. Teams: "
+            + ", ".join(sorted(f"{t['team_name']} (id {t['team_id']})" for t in teams))
+        )
     if team_name:
         want = team_name.strip().lower()
         for t in teams:

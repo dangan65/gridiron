@@ -79,6 +79,24 @@ RUSHING_POSITION_GROUPS = ("QB", "RB")
 
 OTHER = "OTHER"  # identity-calibrated — not a group Phase 5 found evidence on
 
+#: The thresholds every calibration pool is built from — training's production
+#: calibrators (``train.py``) and the gate's walk-forward calibrators
+#: (``backtest/calibration.py``) alike. They used to differ (4-5 spot thresholds vs this
+#: dense grid), so the gate validated a calibrator production never served: for
+#: ``receiving_yards/RB`` the gate fit isotonic while production served identity
+#: (AUDIT.md H3). Step 5 for yards (19.5-99.5), step 1 for receptions (1.5-7.5).
+CALIBRATION_THRESHOLDS: dict[str, tuple[float, ...]] = {
+    "rushing_yards": tuple(t + 0.5 for t in range(19, 100, 5)),
+    "receiving_yards": tuple(t + 0.5 for t in range(19, 100, 5)),
+    "receptions": (1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5),
+}
+
+#: A calibrator may move a probability but may not manufacture certainty the raw model
+#: did not claim: its output is kept within [min(raw, EPS), max(raw, 1 - EPS)]. Every
+#: fitted isotonic map used to reach exactly 1.0 (e.g. QB rushing for raw >= 0.747),
+#: serving P(under) = 0 (AUDIT.md B7). A raw 0 (a player ruled out) stays 0.
+CERTAINTY_EPS = 0.01
+
 
 def position_group_for(target: str, position: str) -> str:
     """The calibration group for a (target, position) pair. Anything outside the
@@ -138,10 +156,13 @@ def apply_calibrator(cal: dict, p: np.ndarray) -> np.ndarray:
     if method == "identity":
         return p
     if method == "isotonic":
-        return np.interp(p, cal["x"], cal["y"])
-    if method == "platt":
-        return 1.0 / (1.0 + np.exp(-(cal["a"] * p + cal["b"])))
-    raise ValueError(f"unknown calibrator method {method!r}")
+        out = np.interp(p, cal["x"], cal["y"])
+    elif method == "platt":
+        out = 1.0 / (1.0 + np.exp(-(cal["a"] * p + cal["b"])))
+    else:
+        raise ValueError(f"unknown calibrator method {method!r}")
+    # Both bounds are non-decreasing in p, so clipping keeps the map monotone.
+    return np.clip(out, np.minimum(p, CERTAINTY_EPS), np.maximum(p, 1.0 - CERTAINTY_EPS))
 
 
 #: A calibrator must preserve at least this fraction of the raw input's dynamic range,

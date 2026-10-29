@@ -1,9 +1,15 @@
 # Contract — `lines`
 
+> **CANCELLED (D-0048, 2026-09-22). Do not build against this contract.** The user does
+> not want posted lines or expected value; Phase 6 will not happen. No `lines_archive`,
+> `devig` or `ev_board` table exists, and the `lines`/`ev` commands were removed on
+> 2026-10-15. Kept for the record of why hand entry was chosen, should the scope ever
+> return. The credential paragraph below is also superseded: the user's own logins are
+> permitted (D-0051).
+
 **Owner:** the orchestrator. Agents read this; they do not edit it.
 
-**Authored:** 2026-09-17 at the close of Phase 0. Phase 6 builds against it, and Phase 6
-does not start until the Phase 5 calibration gate passes.
+**Authored:** 2026-09-17 at the close of Phase 0.
 
 ---
 
@@ -24,9 +30,9 @@ not assumed:
 So: the user copies the props table from whatever odds page they already read into
 `data/lines/inbox/`, and `make lines` parses it. Sixty seconds a week, nothing to break.
 
-**No API keys. No accounts. No signups. No quota'd free tiers.** There is no credential
-slot in this project and none is to be scaffolded. A agent wanting a source that
-needs a signup reports it as a finding.
+**No paid API keys, vendors or quota'd free tiers** (superseded wording — see D-0051: the
+user's own account logins are permitted, in `.secrets/`). A agent wanting a source
+that needs a paid signup reports it as a finding.
 
 ---
 

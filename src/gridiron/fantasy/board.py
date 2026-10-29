@@ -13,16 +13,20 @@ _ADAPTERS = {"espn": espn, "cbs": cbs}
 
 
 def roster_reference(con: duckdb.DuckDBPyConnection, season: int) -> pl.DataFrame:
-    """Name/team/gsis_id for the latest week's rostered skill players."""
+    """Name/team/gsis_id for every skill player on a roster this season, at his most
+    recent roster row. Using only the latest *week* dropped every player whose team was
+    on bye that week, and anyone whose latest row had another status (a trade), so they
+    could not be matched at all."""
     return con.execute(
         """
-        SELECT DISTINCT p.gsis_id, p.display_name, r.team
-        FROM rosters_weekly r JOIN players p ON p.gsis_id = r.gsis_id
-        WHERE r.season = ?
-          AND r.week = (SELECT MAX(week) FROM rosters_weekly WHERE season = ?)
-          AND r.position IN ('QB','RB','WR','TE') AND r.status IN ('ACT','INA')
+        SELECT gsis_id, display_name, team FROM (
+            SELECT p.gsis_id, p.display_name, r.team,
+                   ROW_NUMBER() OVER (PARTITION BY r.gsis_id ORDER BY r.week DESC) AS rn
+            FROM rosters_weekly r JOIN players p ON p.gsis_id = r.gsis_id
+            WHERE r.season = ? AND r.game_type = 'REG' AND r.position IN ('QB','RB','WR','TE')
+        ) WHERE rn = 1
         """,
-        [season, season],
+        [season],
     ).pl()
 
 
@@ -71,7 +75,7 @@ def project_roster(
     if sub.height == 0:
         return pl.DataFrame()
     slots = {m["gsis_id"]: m.get("slot") for m in mapped.matched}
-    cols = {t: predictor.predict_conditional_mean(sub, t) for t in targets}
+    cols = {t: predictor.predict_active_mean(sub, t) for t in targets}
     out = sub.select(["player_id", "position", "team", "opponent_team", "p_active",
                       "p_used_given_active", "report_status"])
     for t, v in cols.items():
@@ -79,3 +83,23 @@ def project_roster(
     return out.with_columns(
         pl.col("player_id").replace_strict(slots, default=None).alias("slot")
     )
+
+
+def league_rostered(platform: str, con: duckdb.DuckDBPyConnection, season: int) -> tuple[set[str] | None, str | None]:
+    """gsis_ids rostered by **any** team in the league — a waiver list must exclude them
+    all, not just the user's own team. ``(None, reason)`` when unavailable."""
+    adapter = _ADAPTERS.get(platform)
+    if adapter is None:
+        return None, f"unknown platform {platform!r}"
+    try:
+        creds = load(platform)
+        teams = adapter.fetch_rosters(creds)
+    except CredentialsUnavailable as exc:
+        return None, str(exc)
+    except Exception as exc:  # adapters raise their own typed, message-safe errors
+        return None, f"{type(exc).__name__}: {exc}"
+    ref = roster_reference(con, season)
+    ids: set[str] = set()
+    for t in teams:
+        ids |= set(map_players(platform, t["team_name"], t["players"], ref).gsis_ids)
+    return ids, None

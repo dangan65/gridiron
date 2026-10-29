@@ -20,7 +20,6 @@ every occurrence, which is what this file is.
 
 from __future__ import annotations
 
-import pytest
 
 from gridiron.backtest import findings as fx
 

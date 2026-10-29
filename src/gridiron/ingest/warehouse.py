@@ -137,17 +137,16 @@ def register_views(con: duckdb.DuckDBPyConnection) -> list[str]:
     return created
 
 
-def open_warehouse() -> duckdb.DuckDBPyConnection:
+def open_warehouse(read_only: bool = False) -> duckdb.DuckDBPyConnection:
+    """The warehouse is views over Parquet, so a reader needs no file at all:
+    ``read_only=True`` registers the same views in an in-memory catalog and takes no
+    lock. Readers (report, start/sit, waivers, fantasy, project) used to take the file's
+    write lock and failed whenever a build or the gate was running."""
+    if read_only:
+        con = duckdb.connect(":memory:")
+        register_views(con)
+        return con
     DUCKDB_PATH.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(DUCKDB_PATH))
     register_views(con)
     return con
-
-
-def view_row_counts(con: duckdb.DuckDBPyConnection, view: str, season_col: str = "season") -> list[tuple[int, int]]:
-    """Per-season row counts for a registered view, for reporting/verification."""
-    query = (
-        f"SELECT {season_col} AS season, COUNT(*) AS n FROM {view} "
-        f"GROUP BY {season_col} ORDER BY {season_col}"
-    )
-    return con.execute(query).fetchall()

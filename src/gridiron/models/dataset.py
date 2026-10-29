@@ -44,7 +44,8 @@ from __future__ import annotations
 import duckdb
 import polars as pl
 
-from gridiron.signals.usage import USAGE_THRESHOLD  # "targets_plus_carries>=3" — imported, not restated
+from gridiron.signals.usage import USAGE_THRESHOLD  # noqa: F401 — re-exported; train.py reads ds.USAGE_THRESHOLD
+
 
 TARGETS = ("rushing_yards", "receiving_yards", "receptions")
 
@@ -64,11 +65,13 @@ NUMERIC_FEATURES = (
     "rz20_touches_L3", "rz10_touches_L3", "rz20_share_L3",
     "ypc_L3_dev", "ypt_L3_dev", "yac_per_rec_L3_dev", "catch_rate_L3_dev",
     "racr_L3", "td_per_rz_touch_L3_dev",
-    "implied_team_total", "spread_line", "total_line", "wind", "temp",
+    # wind/temp are not model inputs: unknowable before kickoff, and "missing" meant
+    # "dome" in training but "not played yet" at serve (D-0041 -> D-0054).
+    "implied_team_total", "spread_line", "total_line",
     "opp_pos_rank_L4",
     "beneficiary_carries", "beneficiary_targets", "beneficiary_rz",
 )
-BOOLEAN_FEATURES = ("wind_is_missing", "is_indoor")
+BOOLEAN_FEATURES = ("is_indoor",)  # wind_is_missing dropped — D-0054
 POSITIONS = ("QB", "RB", "WR", "TE")
 CATEGORICAL_FEATURES = ("position",)  # one-hot encoded — see encode_features()
 
@@ -85,17 +88,42 @@ SELECT
     COALESCE(ps.receptions, 0)::DOUBLE AS receptions,
     COALESCE(ps.targets, 0) AS targets,
     COALESCE(ps.carries, 0) AS carries,
-    COALESCE(ps.targets, 0) + COALESCE(ps.carries, 0) AS touches
+    COALESCE(ps.targets, 0) + COALESCE(ps.carries, 0) AS touches,
+    -- Phase 2's chosen "active" label (offense snaps > 0, signals/availability.py),
+    -- or any recorded touch. Post-game fact: used only to fit the not-used term of the
+    -- composition (models/compose.py), never as a feature.
+    (COALESCE(act.offsnap, 0) = 1
+     OR COALESCE(ps.targets, 0) + COALESCE(ps.carries, 0) > 0) AS label_active
 FROM features f
+-- Only games that have been played. A missing player_stats row is coalesced to 0
+-- (a DNP), which is only true once the game is over: for an unplayed game the 0 is
+-- fabricated. Without this join the gate scored >=505 unplayed week-4 rows as zeros on
+-- 2026-10-01, and every mid-week retrain fed ~500 fake zeros per target into the
+-- production calibrator pool (AUDIT.md H1).
+JOIN (
+    SELECT season, week, home_team AS team FROM schedules
+    WHERE game_type = 'REG' AND result IS NOT NULL
+    UNION
+    SELECT season, week, away_team AS team FROM schedules
+    WHERE game_type = 'REG' AND result IS NOT NULL
+) done ON done.season = f.season AND done.week = f.week AND done.team = f.team
 LEFT JOIN player_stats ps
     ON ps.player_id = f.player_id AND ps.season = f.season AND ps.week = f.week
     AND ps.season_type = 'REG'
+LEFT JOIN (
+    SELECT x.gsis_id, s.season, s.week, MAX(CASE WHEN s.offense_snaps > 0 THEN 1 ELSE 0 END) AS offsnap
+    FROM snap_counts s
+    JOIN (SELECT gsis_id, pfr_id FROM players WHERE pfr_id IS NOT NULL) x ON x.pfr_id = s.pfr_player_id
+    WHERE s.season BETWEEN {lo} AND {hi}
+    GROUP BY 1, 2, 3
+) act ON act.gsis_id = f.player_id AND act.season = f.season AND act.week = f.week
 WHERE f.season BETWEEN {lo} AND {hi}
 """
 
 
 def load_modeling_frame(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
-    """One row per ``(season, week, player_id)`` for seasons ``[lo, hi]``: every
+    """One row per ``(season, week, player_id)`` for seasons ``[lo, hi]``, **completed
+    games only** (``schedules.result IS NOT NULL`` for the player's team-week): every
     stage-two feature, the two stage-one probabilities, the three raw targets, and
     ``label_used`` (``touches >= 3``)."""
     numeric_cols = ", ".join(f"f.{c}" for c in NUMERIC_FEATURES)

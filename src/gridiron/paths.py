@@ -8,7 +8,16 @@ directory, so the CLI behaves identically whether invoked as
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+
+
+def _env_path(var: str, default: Path) -> Path:
+    """An environment override for a *writable* location. Exists so the test suite can
+    point every write at a scratch directory (tests/conftest.py) — the suite once rewrote
+    the real ``data/derived/signals/`` on every run. Unset in normal use."""
+    value = os.environ.get(var)
+    return Path(value) if value else default
 
 
 def _find_project_root() -> Path:
@@ -24,13 +33,11 @@ DATA_DIR = PROJECT_ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 NFLVERSE_RAW_DIR = RAW_DIR / "nflverse"
 NEWS_RAW_DIR = RAW_DIR / "news"
-LOG_DIR = DATA_DIR / "logs"
+LOG_DIR = _env_path("GRIDIRON_LOG_DIR", DATA_DIR / "logs")
 SUSPICIOUS_LOG = LOG_DIR / "suspicious_content.log"
-DUCKDB_PATH = DATA_DIR / "gridiron.duckdb"
-LINES_INBOX_DIR = DATA_DIR / "lines" / "inbox"
-LINES_UNPARSED_DIR = DATA_DIR / "lines" / "unparsed"
+DUCKDB_PATH = _env_path("GRIDIRON_DUCKDB_PATH", DATA_DIR / "gridiron.duckdb")
 
-DERIVED_DIR = DATA_DIR / "derived"
+DERIVED_DIR = _env_path("GRIDIRON_DERIVED_DIR", DATA_DIR / "derived")
 SIGNALS_DIR = DERIVED_DIR / "signals"
 FEATURES_DIR = DERIVED_DIR / "features"
 

@@ -241,8 +241,8 @@ def _make_fixture(mem: duckdb.DuckDBPyConnection, signal_rows: list[dict]) -> No
     mem.sql(
         """
         CREATE TABLE schedules AS SELECT * FROM (VALUES
-            (2099, 1, 'AAA', 'BBB', DATE '2099-09-08', '13:00')
-        ) AS x(season, week, home_team, away_team, gameday, gametime)
+            (2099, 1, 'AAA', 'BBB', DATE '2099-09-08', '13:00', 'REG')
+        ) AS x(season, week, home_team, away_team, gameday, gametime, game_type)
         """
     )
     mem.sql(
@@ -257,7 +257,7 @@ def _make_fixture(mem: duckdb.DuckDBPyConnection, signal_rows: list[dict]) -> No
 
 
 def test_availability_join_excludes_signal_observed_after_kickoff() -> None:
-    """Kickoff is 2099-09-08 13:00 UTC (see fixture). One legitimate pre-kickoff
+    """Kickoff is 2099-09-08 13:00 ET = 17:00 UTC (see fixture). One legitimate pre-kickoff
     signal (p_active=0.42) and one poisoned post-kickoff signal (p_active=0.01,
     written for the same player-week, as could happen with a late correction) — the
     join predicate must select only the pre-kickoff row."""
@@ -269,7 +269,7 @@ def test_availability_join_excludes_signal_observed_after_kickoff() -> None:
                 signal_id="s1", p_active=0.42, observed_at=datetime(2099, 9, 7, 12, 0, 0, tzinfo=UTC)
             ),
             _availability_signal_row(
-                signal_id="s2", p_active=0.01, observed_at=datetime(2099, 9, 8, 14, 0, 0, tzinfo=UTC)
+                signal_id="s2", p_active=0.01, observed_at=datetime(2099, 9, 8, 18, 0, 0, tzinfo=UTC)
             ),
         ],
     )
@@ -277,6 +277,20 @@ def test_availability_join_excludes_signal_observed_after_kickoff() -> None:
     row = out.filter(pl.col("player_id") == "p1")
     assert row.height == 1
     assert row["p_active"][0] == pytest.approx(0.42)
+    mem.close()
+
+
+def test_live_only_signals_never_reach_a_feature() -> None:
+    """AUDIT.md A11: `backtestable` was written on every signal and read by nothing; a
+    live-only row was excluded only because its signal_type happened not to be listed."""
+    mem = duckdb.connect(":memory:")
+    _make_fixture(
+        mem,
+        [_availability_signal_row(signal_id="s1", p_active=0.33, backtestable=False,
+                                  observed_at=datetime(2099, 9, 7, 12, 0, 0, tzinfo=UTC))],
+    )
+    out = feat_availability.build_availability(mem, 2099, 2099)
+    assert out.filter(pl.col("player_id") == "p1")["p_active"][0] is None
     mem.close()
 
 
@@ -288,7 +302,7 @@ def test_availability_join_drops_signal_entirely_when_only_post_kickoff_exists()
         mem,
         [
             _availability_signal_row(
-                signal_id="s1", p_active=0.77, observed_at=datetime(2099, 9, 8, 15, 0, 0, tzinfo=UTC)
+                signal_id="s1", p_active=0.77, observed_at=datetime(2099, 9, 8, 19, 0, 0, tzinfo=UTC)
             )
         ],
     )
@@ -296,6 +310,20 @@ def test_availability_join_drops_signal_entirely_when_only_post_kickoff_exists()
     row = out.filter(pl.col("player_id") == "p1")
     assert row.height == 1
     assert row["p_active"][0] is None
+    mem.close()
+
+
+def test_kickoff_is_read_as_eastern_time() -> None:
+    """AUDIT.md A7/D14: nflverse `gametime` is US/Eastern; it was labelled UTC, putting
+    every kickoff 4-5 hours early. A signal observed at 15:00 UTC (11:00 ET) is before a
+    13:00 ET kickoff and must be kept."""
+    mem = duckdb.connect(":memory:")
+    _make_fixture(
+        mem,
+        [_availability_signal_row(signal_id="s1", p_active=0.66, observed_at=datetime(2099, 9, 8, 15, 0, 0, tzinfo=UTC))],
+    )
+    out = feat_availability.build_availability(mem, 2099, 2099)
+    assert out.filter(pl.col("player_id") == "p1")["p_active"][0] == pytest.approx(0.66)
     mem.close()
 
 
@@ -328,7 +356,7 @@ def test_availability_signals_never_observed_after_kickoff_real_data(con) -> Non
             JOIN k ON k.season = f.season AND k.week = f.week AND k.team = r.team
             WHERE s.signal_type = 'availability' AND s.season = f.season AND s.week = f.week
               AND s.player_id = f.player_id AND s.p_active = f.p_active
-              AND s.observed_at < (k.kickoff AT TIME ZONE 'UTC')
+              AND s.observed_at < (k.kickoff AT TIME ZONE 'America/New_York')
         )
         """
     ).fetchone()[0]
@@ -385,13 +413,33 @@ def test_environment_sql_never_references_game_outcome_columns() -> None:
     assert not any(f in feat_environment._OPP_RANK_SQL for f in forbidden)
 
 
+def test_unplayed_retractable_roof_takes_the_stadium_modal_state() -> None:
+    """AUDIT.md A8: roof is recorded only once a retractable-roof game is played, so an
+    upcoming game there had is_indoor = NULL — a state training never saw."""
+    mem = duckdb.connect(":memory:")
+    mem.sql(
+        """
+        CREATE TABLE schedules AS SELECT * FROM (VALUES
+            (2099, 1, 'AAA', 'BBB', 1.0, 44.0, CAST(NULL AS DOUBLE), CAST(NULL AS INTEGER), 'closed', 'RET', 'REG'),
+            (2099, 2, 'AAA', 'CCC', 1.0, 44.0, CAST(NULL AS DOUBLE), CAST(NULL AS INTEGER), 'closed', 'RET', 'REG'),
+            (2099, 3, 'AAA', 'DDD', 1.0, 44.0, CAST(NULL AS DOUBLE), CAST(NULL AS INTEGER), 'open', 'RET', 'REG'),
+            (2099, 4, 'AAA', 'EEE', 1.0, 44.0, CAST(NULL AS DOUBLE), CAST(NULL AS INTEGER), NULL, 'RET', 'REG')
+        ) AS x(season, week, home_team, away_team, spread_line, total_line, wind, temp, roof, stadium_id, game_type)
+        """
+    )
+    out = feat_environment.build_environment_team(mem, 2099, 2099)
+    wk4 = out.filter((pl.col("week") == 4) & (pl.col("team") == "AAA"))
+    assert wk4["roof"][0] == "closed" and wk4["is_indoor"][0] is True
+    assert out.filter(pl.col("week") == 3)["roof"].to_list() == ["open", "open"]  # own roof kept
+
+
 def test_implied_team_total_formula_sums_to_total_line() -> None:
     mem = duckdb.connect(":memory:")
     mem.sql(
         """
         CREATE TABLE schedules AS SELECT * FROM (VALUES
-            (2099, 1, 'AAA', 'BBB', 4.0, 48.0, CAST(NULL AS DOUBLE), CAST(NULL AS INTEGER), 'outdoors')
-        ) AS x(season, week, home_team, away_team, spread_line, total_line, wind, temp, roof)
+            (2099, 1, 'AAA', 'BBB', 4.0, 48.0, CAST(NULL AS DOUBLE), CAST(NULL AS INTEGER), 'outdoors', 'S1', 'REG')
+        ) AS x(season, week, home_team, away_team, spread_line, total_line, wind, temp, roof, stadium_id, game_type)
         """
     )
     out = feat_environment.build_environment_team(mem, 2099, 2099)
@@ -409,11 +457,21 @@ def test_wind_is_missing_never_imputed(con) -> None:
     assert missing["wind"].null_count() == missing.height  # every flagged row is genuinely null, never 0-filled
 
 
-def test_opp_pos_rank_is_null_in_week_one(con) -> None:
+def test_opp_pos_rank_is_null_when_no_prior_games_exist(con) -> None:
+    """Built over one season only, week 1 has no earlier game to rank from."""
     ranks = feat_environment.build_opp_pos_rank(con, CACHED_SEASON, CACHED_SEASON)
     week1 = ranks.filter(pl.col("week") == 1)
     assert week1.height > 0
     assert week1["opp_pos_rank_L4"].null_count() == week1.height
+
+
+def test_opp_pos_rank_carries_over_from_the_prior_season(con) -> None:
+    """Production builds over the full history, where week 1 ranks from the defense's
+    last games of the previous season — intended (contracts/features.md), and what the
+    old single-season test above misrepresented as 'null in week one' (AUDIT.md A10)."""
+    ranks = feat_environment.build_opp_pos_rank(con, CACHED_SEASON - 1, CACHED_SEASON)
+    week1 = ranks.filter((pl.col("season") == CACHED_SEASON) & (pl.col("week") == 1))
+    assert week1["opp_pos_rank_L4"].null_count() < week1.height * 0.1
 
 
 # --------------------------------------------------------------------------------
@@ -430,7 +488,10 @@ def test_build_features_table_respects_primary_key(con) -> None:
 
 
 def test_build_features_writes_parquet_and_registers_view(con, tmp_path, monkeypatch) -> None:
+    # Both: build writes via build.FEATURES_DIR, the view reads warehouse.FEATURES_DIR.
+    # Patching only the first made the view count come from the real file (AUDIT.md D11).
     monkeypatch.setattr("gridiron.features.build.FEATURES_DIR", tmp_path)
+    monkeypatch.setattr("gridiron.ingest.warehouse.FEATURES_DIR", tmp_path)
     summary = feat_build.build_features(con, [CACHED_SEASON])
     assert summary["per_season_row_counts"][CACHED_SEASON] > 0
     assert (tmp_path / f"{CACHED_SEASON}.parquet").exists()
@@ -439,10 +500,16 @@ def test_build_features_writes_parquet_and_registers_view(con, tmp_path, monkeyp
 
 
 def test_build_features_is_idempotent(con, tmp_path, monkeypatch) -> None:
+    """Content, not just row counts (AUDIT.md D11)."""
+    from polars.testing import assert_frame_equal
+
     monkeypatch.setattr("gridiron.features.build.FEATURES_DIR", tmp_path)
-    first = feat_build.build_features(con, [CACHED_SEASON])
-    second = feat_build.build_features(con, [CACHED_SEASON])
-    assert first["per_season_row_counts"] == second["per_season_row_counts"]
+    monkeypatch.setattr("gridiron.ingest.warehouse.FEATURES_DIR", tmp_path)
+    feat_build.build_features(con, [CACHED_SEASON])
+    first = pl.read_parquet(tmp_path / f"{CACHED_SEASON}.parquet").sort(["week", "player_id"])
+    feat_build.build_features(con, [CACHED_SEASON])
+    second = pl.read_parquet(tmp_path / f"{CACHED_SEASON}.parquet").sort(["week", "player_id"])
+    assert_frame_equal(first, second, check_exact=False, abs_tol=1e-9)
 
 
 def test_build_features_raises_on_undocumented_empty_season(con, tmp_path, monkeypatch) -> None:

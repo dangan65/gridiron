@@ -29,7 +29,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import numpy as np
-import polars as pl
 import scipy.stats as st
 
 try:
@@ -49,6 +48,9 @@ _LGB_PARAMS = dict(
     lambda_l1=0.5,
     lambda_l2=0.5,
     verbosity=-1,
+    seed=7,
+    deterministic=True,
+    force_col_wise=True,
 )
 
 

@@ -3,35 +3,52 @@
 Replaces the EV board the original Phase 7 specified: the project's scope changed on
 2026-09-22 to projections only, with no posted lines and no expected value anywhere.
 
-Two rules govern what this page is allowed to say.
+Three rules govern what this page is allowed to say.
 
-**It shows the model's calibration record next to its current claims.** PROJECT.md is
-explicit that a tool asking you to depart from a number should show how often that has
-worked. Every probability here is emitted by a model whose interval coverage is 74-78%
-against an 80% target and whose TE receptions below t=2.5 is excluded from pricing
-outright — so those facts appear on the page, not in a file someone might not open.
+**It shows the model's calibration record next to its current claims**, read from the
+last gate run (``reports/calibration_summary.json``), never typed into this file.
+
+**It says how fresh its inputs are and whether the week is still ahead.** A board built
+on last week's injuries, or for a week already played, looks exactly like a good board
+unless it says so (AUDIT.md H5/H6).
 
 **It never claims to beat a market.** There is no line archive, no prop-price history,
-and no forward test. This page reports what the model thinks, and how honest that has
-been historically. Nothing more.
+and no forward test against prices. This page reports what the model thinks, and how
+honest that has been. Nothing more.
 """
 
 from __future__ import annotations
 
 import html
+import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 import duckdb
 import polars as pl
 
-import glob
-
+from gridiron.ingest import news as news_mod
 from gridiron.models.distribution import Predictor
-from gridiron.paths import OOS_PREDICTIONS_PATH
+from gridiron.paths import (
+    FEATURES_DIR,
+    NEWS_RAW_DIR,
+    NFLVERSE_RAW_DIR,
+    OOS_PREDICTIONS_PATH,
+    PROJECT_ROOT,
+    SIGNALS_DIR,
+)
+from gridiron.report import forward_log as fl
 from gridiron.report import player_panel as pp
+from gridiron.report import ui
 from gridiron.signals import news_resolve as nr
-from gridiron.paths import PROJECT_ROOT
+from gridiron.signals.availability import load_kickoffs
+
+logger = logging.getLogger("gridiron.report.week")
+
+#: Written by `gridiron calibrate`; the board quotes its measured numbers from here.
+CALIBRATION_SUMMARY_PATH = PROJECT_ROOT / "reports" / "calibration_summary.json"
 
 # Thresholds shown per target. Chosen to bracket a typical starter's range so the
 # columns stay informative rather than saturating at 0.99 or 0.01.
@@ -50,51 +67,10 @@ _POSITIONS_FOR = {
     "rushing_yards": ("RB", "QB"),
     "receptions": ("WR", "TE", "RB"),
 }
-_TOP_N = 25
-
-_CSS = """
-body { font-family: -apple-system, Helvetica, Arial, sans-serif; margin: 2rem auto; max-width: 1180px; color: #1a1a1a; line-height: 1.45; padding: 0 1rem; }
-h1 { border-bottom: 3px solid #222; padding-bottom: .3rem; margin-bottom: .2rem; }
-h2 { margin-top: 2.5rem; border-bottom: 1px solid #ccc; padding-bottom: .2rem; }
-.sub { color: #666; margin-top: 0; }
-table { border-collapse: collapse; width: 100%; margin: .8rem 0 1.5rem 0; font-size: .88rem; }
-th, td { border: 1px solid #ddd; padding: 4px 8px; text-align: right; }
-th { background: #222; color: #fff; text-align: center; }
-td.left { text-align: left; }
-tr:nth-child(even) { background: #f7f7f7; }
-.p-hi { background: #d6ead6; font-weight: 600; }
-.p-mid { background: #f3f3e0; }
-.p-lo { color: #888; }
-.callout { background: #fff6e5; border-left: 4px solid #d99400; padding: .8rem 1rem; margin: 1rem 0; }
-.callout.stop { background: #fff0f0; border-left-color: #b30000; }
-.callout.ok { background: #f2fff2; border-left-color: #1a7a1a; }
-code { background: #eee; padding: 1px 5px; border-radius: 3px; }
-.flag { font-size: .78rem; padding: 1px 6px; border-radius: 9px; background: #b30000; color: #fff; }
-.flag.q { background: #d99400; }
-.muted { color: #777; font-size: .85rem; }
-.newsflag { font-size: .72rem; color: #0645ad; text-decoration: underline; white-space: nowrap; }
-.newsflag:hover { color: #b30000; }
-details.newsitem:target { background: #fffbe6; outline: 2px solid #d99400; }
-details.newsitem { margin: .35rem 0; }
-details.newsitem summary { cursor: pointer; font-weight: 600; font-size: .9rem; }
-.newslist { margin: .3rem 0 .6rem 1.2rem; font-size: .85rem; }
-.newslist li { margin: .18rem 0; }
-.newslist .src { color: #777; font-size: .78rem; }
-.override { background: #fff0f0; border-left: 4px solid #b30000; padding: .6rem .9rem; margin: .5rem 0; }
-footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #ccc; color: #666; font-size: .85rem; }
-"""
-
+_TOP_N = 40
 
 def _esc(x: object) -> str:
     return html.escape(str(x))
-
-
-def _p_class(p: float) -> str:
-    if p >= 0.65:
-        return "p-hi"
-    if p >= 0.35:
-        return "p-mid"
-    return "p-lo"
 
 
 def load_week(con: duckdb.DuckDBPyConnection, season: int, week: int) -> pl.DataFrame:
@@ -105,17 +81,108 @@ def load_week(con: duckdb.DuckDBPyConnection, season: int, week: int) -> pl.Data
     return df.join(names, on="player_id", how="left")
 
 
-def _injury_state(con: duckdb.DuckDBPyConnection, season: int, week: int) -> dict:
-    """Whether this week's injury report has published at all.
+def _safe_href(url: object) -> str:
+    """Only http(s) links are rendered as links; anything else from a feed (e.g.
+    ``javascript:``) is dropped to ``#`` (AUDIT.md F9)."""
+    u = str(url or "")
+    return html.escape(u) if urlparse(u).scheme in ("http", "https") else "#"
 
-    Availability is the highest-value signal in this project, and it arrives on Friday.
-    A board built before then is the everyone-healthy case and has to say so — the
-    difference is not cosmetic.
-    """
+
+def week_state(con: duckdb.DuckDBPyConnection, season: int, week: int) -> dict:
+    """Games scheduled, games final, and which teams have already kicked off."""
+    rows = con.execute(
+        """
+        SELECT home_team, away_team, result IS NOT NULL AS final
+        FROM schedules WHERE season = ? AND week = ? AND game_type = 'REG'
+        """,
+        [season, week],
+    ).fetchall()
+    final_teams = {t for h, a, f in rows if f for t in (h, a)}
+    return {"n_games": len(rows), "n_final": sum(1 for r in rows if r[2]), "final_teams": final_teams,
+            "teams": {t for h, a, _ in rows for t in (h, a)}}
+
+
+def next_unplayed_week(con: duckdb.DuckDBPyConnection, season: int) -> int | None:
+    """The earliest regular-season week with a game not yet final — the week a board is
+    for, absent an explicit choice. Replaces the Makefile's hard-coded ``WEEK ?= 3``."""
     row = con.execute(
-        "SELECT COUNT(*) FROM injuries WHERE season = ? AND week = ?", [season, week]
+        "SELECT MIN(week) FROM schedules WHERE season = ? AND game_type = 'REG' AND result IS NULL",
+        [season],
     ).fetchone()
-    return {"n_report_rows": int(row[0]) if row else 0}
+    return int(row[0]) if row and row[0] is not None else None
+
+
+def _injury_state(con: duckdb.DuckDBPyConnection, season: int, week: int, teams: set[str]) -> dict:
+    """Which teams playing this week have any designation on file.
+
+    Counting injury *rows* was wrong: the feed carries practice-only rows with a null
+    ``report_status`` from Wednesday on, so a Thursday pull read "257 designations
+    loaded" while not one player was designated (AUDIT.md H5). The game designation
+    (Out/Doubtful/Questionable) is what the model uses, and it publishes per team —
+    usually Friday, Thursday for a Thursday game."""
+    rows = con.execute(
+        """
+        SELECT team, COUNT(*) FILTER (WHERE report_status IS NOT NULL) AS n_designated
+        FROM injuries WHERE season = ? AND week = ?
+        GROUP BY team
+        """,
+        [season, week],
+    ).fetchall()
+    designated = {t: int(n) for t, n in rows if n}
+    with_report = sorted(t for t in teams if t in designated)
+    without = sorted(t for t in teams if t not in designated)
+    return {"teams_with": with_report, "teams_without": without, "n_designations": sum(designated.values())}
+
+
+def _mtime(path: Path) -> str | None:
+    try:
+        return datetime.fromtimestamp(path.stat().st_mtime, UTC).strftime("%Y-%m-%d %H:%M UTC")
+    except FileNotFoundError:
+        return None
+
+
+def data_freshness(season: int, predictor: Predictor) -> list[tuple[str, str | None]]:
+    """When each input was last written. File times stand in for fetch times on the
+    raw cache: a season file is rewritten exactly when it is pulled."""
+    items = [
+        (f"Injuries ({season})", _mtime(NFLVERSE_RAW_DIR / "injuries" / f"{season}.parquet")),
+        (f"Rosters ({season})", _mtime(NFLVERSE_RAW_DIR / "rosters_weekly" / f"{season}.parquet")),
+        (f"Schedules/results ({season})", _mtime(NFLVERSE_RAW_DIR / "schedules" / f"{season}.parquet")),
+        (f"Box scores ({season})", _mtime(NFLVERSE_RAW_DIR / "player_stats" / f"{season}.parquet")),
+        ("Signals", _mtime(SIGNALS_DIR / f"{season}.parquet")),
+        ("Features", _mtime(FEATURES_DIR / f"{season}.parquet")),
+        ("Model trained", (predictor.manifest.get("provenance") or {}).get("created_at")),
+    ]
+    news_files = sorted(NEWS_RAW_DIR.glob("*/archive.parquet"))
+    items.append(("News archive", max((m for m in map(_mtime, news_files) if m), default=None)))
+    return items
+
+
+def _coverage_line() -> str:
+    try:
+        summary = json.loads(CALIBRATION_SUMMARY_PATH.read_text())
+        cov = summary["coverage_two_sided_calibrated"]
+        figs = " / ".join(f"{cov[t]['coverage'] * 100:.1f}%" for t in ("rushing_yards", "receiving_yards", "receptions"))
+        line = (
+            f"Two-sided interval coverage is <b>{figs}</b> (rushing / receiving / receptions) against "
+            f"an 80% target, measured by the gate run of {summary.get('generated_at', 'unknown date')}"
+        )
+        # Say when a point projection is no better than a trailing-3 average (D-0056).
+        weak = []
+        for t, m in (summary.get("mae_vs_baseline") or {}).items():
+            if m.get("mae_model") and m.get("mae_baseline") and m["mae_model"] >= m["mae_baseline"] * 0.99:
+                weak.append(f"{_TARGET_LABELS.get(t, t).lower()} ({(1 - m['mae_model'] / m['mae_baseline']) * 100:+.1f}%)")
+        if weak:
+            line += (
+                "; the point projection for <b>" + ", ".join(weak) + "</b> is no more accurate than a "
+                "trailing 3-game average, so treat those 'If he plays' numbers as a baseline, not an edge"
+            )
+        return line
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        return (
+            "interval coverage: <b>no gate summary on disk</b> — run <code>gridiron calibrate</code>; "
+            "until then no coverage figure is quoted here"
+        )
 
 
 def _beneficiary_rows(con: duckdb.DuckDBPyConnection, season: int, week: int) -> pl.DataFrame:
@@ -141,13 +208,19 @@ def load_player_news(con: duckdb.DuckDBPyConnection, season: int) -> tuple[pl.Da
     ``news_resolve``: they inform what a human reads here and never a trained feature.
     Missing or empty archive is not an error; the board simply says so.
     """
-    files = glob.glob("data/raw/news/**/*.parquet", recursive=True)
+    # Resolved from NEWS_RAW_DIR, not the working directory: run from anywhere else the
+    # old relative glob found nothing and the board said "no news" (AUDIT.md F4).
+    files = sorted(NEWS_RAW_DIR.glob("*/archive.parquet"))
     empty = pl.DataFrame()
     if not files:
         return empty, empty
     items = pl.concat([pl.read_parquet(f) for f in files], how="diagonal_relaxed").unique(
         subset=["source", "url"]
     )
+    # Instruction-shaped items are archived inert and never shown or acted on (D-0015).
+    # Re-checked here so rows archived before a pattern existed are caught too (F3).
+    flagged = [news_mod.is_suspicious(t, sm) for t, sm in zip(items["title"], items["summary"], strict=True)]
+    items = items.filter(~pl.Series(flagged))
     roster = con.execute(
         """
         SELECT DISTINCT p.gsis_id, p.display_name, r.team, r.position
@@ -175,280 +248,397 @@ def _news_block(player_id: str, news: pl.DataFrame) -> str:
     for r in rows.sort("published_at", descending=True, nulls_last=True).head(6).iter_rows(named=True):
         when = str(r.get("published_at") or "")[:10]
         lis.append(
-            f"<li><a href='{_esc(r.get('url'))}' target='_blank' rel='noopener'>"
+            f"<li><a href='{_safe_href(r.get('url'))}' target='_blank' rel='noopener noreferrer'>"
             f"{_esc(str(r.get('title'))[:120])}</a>"
             f" <span class='src'>{_esc(r.get('source'))}{' · ' + when if when else ''}</span></li>"
         )
     return f"<ul class='newslist'>{''.join(lis)}</ul>"
 
 
-def _target_table(df: pl.DataFrame, predictor: Predictor, target: str, news: pl.DataFrame | None = None) -> str:
-    sub = df.filter(pl.col("position").is_in(_POSITIONS_FOR[target]))
-    if sub.height == 0:
-        return "<p class='muted'>No rows for this target.</p>"
-    # A0: the headline is E[X | he plays], not the unconditional expectation. The
-    # unconditional number folds P(active) into the yardage, which reads as a forecast
-    # of Sunday but is an average over worlds where he is inactive — measured at +8.40
-    # yards low on receiving among players who went on to play. P(active) is shown in
-    # its own column instead, so the two questions stay separate.
-    sub = sub.with_columns([
-        pl.Series("proj", predictor.predict_conditional_mean(sub, target)),
-        pl.Series("proj_uncond", predictor.predict_mean(sub, target)),
-    ])
-    sub = sub.sort("proj", descending=True).head(_TOP_N)
+_SHAP_TARGET = {"QB": "rushing_yards", "RB": "rushing_yards", "WR": "receiving_yards", "TE": "receiving_yards"}
 
-    thresholds = _THRESHOLDS[target]
-    probs = {t: predictor.predict_over(sub, target, float(t)) for t in thresholds}
 
-    head = "".join(f"<th>P(&gt;{t})</th>" for t in thresholds)
-    rows: list[str] = []
-    for i, r in enumerate(sub.iter_rows(named=True)):
-        has_news = (
-            news is not None and news.height
-            and news.filter(pl.col("gsis_id") == r["player_id"]).height > 0
-        )
-        # A real anchor, not a styled span. The first version of this was a <span>
-        # coloured link-blue: it looked clickable and was not, which is worse than
-        # leaving it unstyled.
-        news_mark = (
-            f" <a class='newsflag' href='#news-{_esc(r['player_id'])}'>&#9432; news</a>"
-            if has_news else ""
-        )
-        status = r.get("report_status") or ""
-        flag = ""
-        if status in ("Out", "Doubtful"):
-            flag = f" <span class='flag'>{_esc(status)}</span>"
-        elif status == "Questionable":
-            flag = " <span class='flag q'>Q</span>"
-        cells = "".join(
-            f"<td class='{_p_class(float(probs[t][i]))}'>{float(probs[t][i]):.2f}</td>"
-            for t in thresholds
-        )
-        rows.append(
-            f"<tr><td class='left'>"
-            f"<a href='#p-{_esc(r['player_id'])}'>{_esc(r['display_name'])}</a>"
-            f"{flag}{news_mark}</td>"
-            f"<td class='left'>{_esc(r['position'])}</td>"
-            f"<td class='left'>{_esc(r['team'])} vs {_esc(r['opponent_team'])}</td>"
-            f"<td><b>{r['proj']:.1f}</b></td>"
-            f"<td class='muted'>{r['proj_uncond']:.1f}</td>{cells}"
-            f"<td>{float(r['p_active']):.2f}</td></tr>"
-        )
-    return (
-        "<table><thead><tr><th>Player</th><th>Pos</th><th>Matchup</th>"
-        f"<th>If he plays</th><th>Expected</th>{head}<th>P(active)</th></tr></thead>"
-        f"<tbody>{''.join(rows)}</tbody></table>"
+def _kickoffs_utc(con: duckdb.DuckDBPyConnection, season: int, week: int) -> pl.DataFrame:
+    k = load_kickoffs(con, season, season).filter(pl.col("week") == week)
+    return k.with_columns(
+        pl.col("kickoff").dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null")
+        .dt.convert_time_zone("UTC").alias("kickoff_utc")
+    ).select(["team", "kickoff_utc"])
+
+
+def _log_forward(df: pl.DataFrame, predictor: Predictor, con: duckdb.DuckDBPyConnection,
+                 season: int, week: int, generated_at: datetime) -> int:
+    """Append this board's pre-kickoff projections to the forward log (M1). Rows whose
+    game has kicked off are refused by ``forward_log.append``."""
+    targets = ("receiving_yards", "rushing_yards", "receptions")
+    preds = df.select(["season", "week", "player_id", "team"]).with_columns(
+        [pl.Series(f"_p_{t}", predictor.predict_active_mean(df, t)) for t in targets]
     )
-
-
-def build_report(season: int, week: int, con: duckdb.DuckDBPyConnection, out_path: Path) -> Path:
-    df = load_week(con, season, week)
-    if df.height == 0:
-        raise ValueError(
-            f"no feature rows for {season} week {week} — run `gridiron features` first"
+    base = preds.join(_kickoffs_utc(con, season, week), on="team", how="inner")
+    if base.height == 0:
+        return 0
+    model = str((predictor.manifest.get("provenance") or {}).get("created_at"))
+    out = pl.concat([
+        base.select(
+            "season", "week", "player_id", "team", "kickoff_utc",
+            pl.lit(t).alias("target"), pl.col(f"_p_{t}").alias("active_pred"),
         )
-    predictor = Predictor.load()
-    injury = _injury_state(con, season, week)
-    bene = _beneficiary_rows(con, season, week)
-    news, overrides = load_player_news(con, season)
+        for t in targets
+    ]).with_columns(pl.lit(generated_at).alias("generated_at"), pl.lit(model).alias("model_created_at"))
+    return fl.append(out)
 
-    parts: list[str] = [
-        "<!doctype html><html><head><meta charset='utf-8'>",
-        "<meta name='viewport' content='width=device-width, initial-scale=1'>",
-        f"<title>Gridiron — {season} Week {week} projections</title>",
-        f"<style>{_CSS}</style></head><body>",
-        f"<h1>Gridiron — {season} Week {week}</h1>",
-        f"<p class='sub'>Model projections and threshold probabilities. "
-        f"Generated {datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')}.</p>",
-    ]
 
-    # --- the honesty block, first, before any number the reader might act on ---
-    if injury["n_report_rows"] == 0:
-        parts.append(
-            "<div class='callout stop'><b>No injury report has published for this week.</b> "
-            "Every player below reads <code>NoReport</code>, so this board is the "
-            "<b>everyone-healthy case</b>. Availability is the highest-value signal in this "
-            "system — designations land on Friday, and beneficiary signals (who absorbs a "
-            "starter's work) cannot fire at all until they do. Re-run after the report "
-            "publishes; these numbers will move.</div>"
-        )
-    else:
-        parts.append(
-            f"<div class='callout ok'><b>Injury report loaded</b> — "
-            f"{injury['n_report_rows']} designations for this week are reflected below.</div>"
-        )
+def _fantasy(con, season: int, week: int, df: pl.DataFrame, predictor: Predictor, td_coefs: dict) -> dict:
+    """Your leagues: lineup + waivers per platform, or the reason a platform is
+    unavailable. Read-only; failures are shown on the page, never swallowed."""
+    from gridiron.fantasy import board as fb
+    from gridiron.fantasy import scoring
+    from gridiron.fantasy import startsit as ss
+    from gridiron.fantasy import waivers as wv
 
-    parts.append(
-        "<div class='callout'><b>Two projection columns, answering two questions.</b> "
-        "<b>If he plays</b> is <code>E[X | he suits up]</code> — the number you want when "
-        "you are asking what this player does on Sunday. <b>Expected</b> is that figure "
-        "multiplied by his chance of playing, which is the right quantity for scoring the "
-        "model but reads low as a forecast: measured over 2022-2026, among players who "
-        "went on to play, it ran <b>8.4 receiving yards and 7.8 rushing yards low</b>. "
-        "The threshold probabilities stay unconditional — \"will he exceed 39.5 yards\" "
-        "includes the world where he is inactive, and a scratch loses that question.</div>"
-    )
+    out: dict = {}
+    for plat in ("espn", "cbs"):
+        mapped, reason = fb.load_roster(plat, con, season, None)
+        if mapped is None:
+            out[plat] = {"error": reason}
+            continue
+        rules = scoring.league_rules(plat)
+        res = ss.recommend(mapped, ss.score_players(mapped, df, predictor, rules, td_coefs))
+        taken, why = fb.league_rostered(plat, con, season)
+        exclude = (taken or set()) | set(mapped.gsis_ids)
+        wtable, wnotes = wv.build(con, season, week, predictor, rostered_gsis=exclude or None,
+                                  top_n=40, rules=rules, td_coefs=td_coefs)
+        if taken is None:
+            wnotes = [f"league rosters unavailable ({why}) — only your own players are excluded", *wnotes]
+        out[plat] = {"team": mapped.team_name, "rules": rules, "lineup": res, "waivers": wtable, "wnotes": wnotes}
+    return out
 
-    parts.append(
-        "<div class='callout'><b>What these numbers are, and what they are not.</b> "
-        "Each row is this model's own projection and its probability of exceeding a "
-        "threshold. There is no market comparison anywhere on this page: no posted lines, "
-        "no expected value, no claim of edge. Those would require a forward test against "
-        "real prices, which does not exist.<br><br>"
-        "<b>Known weaknesses, measured:</b> two-sided interval coverage is "
-        "<b>74.4% / 75.4% / 77.5%</b> (rushing / receiving / receptions) against an 80% "
-        "target, so the model is somewhat overconfident about ranges. "
-        "<b>TE receptions below 2.5 is excluded from pricing by ruling</b> — it is "
-        "under-predicted by 12–14pp and is the least trustworthy figure here. "
-        "Full detail in <code>reports/calibration.html</code>.</div>"
-    )
 
-    for target in ("receiving_yards", "rushing_yards", "receptions"):
-        parts.append(f"<h2>{_TARGET_LABELS[target]}</h2>")
-        parts.append(_target_table(df, predictor, target, news))
-
-    if overrides.height:
-        rows = "".join(
-            f"<div class='override'><b>{_esc(o['designation'])}</b> — "
-            f"<a href='{_esc(o.get('url'))}' target='_blank' rel='noopener'>"
-            f"{_esc(str(o.get('title'))[:110])}</a> "
-            f"<span class='muted'>({_esc(o.get('source'))})</span></div>"
-            for o in overrides.head(15).iter_rows(named=True)
-        )
-        parts.append(
-            "<h2>News-reported designations</h2>"
-            "<div class='callout stop'><b>These are reported by a news feed and are NOT "
-            "priced by the model.</b> They are shown so you can see them, and flagged "
-            "live-only: there is no archive of historical news with honest timestamps, so "
-            "nothing here can be validated and nothing here feeds a trained feature. "
-            "Treat them as a reason to look, not as a number.</div>" + rows
-        )
-
-    # --- per-player panels ---------------------------------------------------------
-    oos = pp.load_oos(OOS_PREDICTIONS_PATH)
-    live_actuals = pp.load_live_actuals(con, season)
-    # Played-ness is per TEAM-week, not per week. On a Sunday, the Thursday game is
-    # complete while thirty teams have not kicked off; treating the whole week as played
-    # puts "actual 0.0" against players whose game has not happened. schedules.result is
-    # null until a game is final, which is the per-game signal we need.
-    played_team_weeks = {
-        (int(r[0]), str(r[1]))
-        for r in con.execute(
-            """
-            SELECT week, home_team FROM schedules
-            WHERE season = ? AND game_type = 'REG' AND result IS NOT NULL
-            UNION ALL
-            SELECT week, away_team FROM schedules
-            WHERE season = ? AND game_type = 'REG' AND result IS NOT NULL
-            """,
-            [season, season],
-        ).fetchall()
-    }
-    parts.append("<h2>Players</h2>")
-    parts.append(
-        "<div class='callout'><b>Track record is out-of-sample only.</b> Each row is what "
-        "the model said <i>before</i> that game, from a fit that never saw the season. "
-        "Weeks the current model trained on are excluded — grading itself on those would "
-        "flatter it while reading exactly like a record. The table is short early in a "
-        "season and grows a row each week.<br><br>"
-        "<b>The summary is generated from the numbers beside it</b>, not written by a "
-        "language model: every clause is traceable to a displayed value, so it cannot "
-        "invent a detail.</div>"
-    )
-    shown = df.sort("p_active", descending=True)
-    panels = []
-    for r in shown.iter_rows(named=True):
+def _player_templates(df, predictor, con, season, news, forward, oos, live_actuals, played_team_weeks) -> str:
+    parts = []
+    for r in df.iter_rows(named=True):
         pid = r["player_id"]
         player_played = {w for (w, tm) in played_team_weeks if tm == r["team"]}
-        rec = pp.track_record(oos, pid, season, player_played, live_actuals)
-        has_news = news.height and news.filter(pl.col("gsis_id") == pid).height > 0
-        if rec.height == 0 and not has_news and float(r.get("p_active") or 0) < 0.5:
-            continue  # nothing to say about him yet
+        rec = pp.track_record(forward, pid, season, player_played, live_actuals) if forward.height else pl.DataFrame()
+        source = "forward"
+        if rec.height == 0:
+            rec = pp.track_record(oos, pid, season, player_played, live_actuals)
+            source = "backtest"
+        has_news = bool(news.height) and news.filter(pl.col("gsis_id") == pid).height > 0
+        shap_target = _SHAP_TARGET.get(r.get("position"), "receiving_yards")
         drivers = None
-        try:
-            drivers = predictor.explain_row(df.filter(pl.col("player_id") == pid), "receiving_yards")
-        except Exception:
-            drivers = None
-        news_html = _news_block(pid, news) if has_news else ""
-        panels.append(
-            f"<details class='newsitem' id='p-{_esc(pid)}'>"
-            f"<summary>{_esc(r['display_name'])} <span class='src'>"
-            f"{_esc(r['position'])} · {_esc(r['team'])} vs {_esc(r['opponent_team'])}</span></summary>"
-            f"<p>{pp.generate_summary(r, rec)}</p>"
-            f"<p class='muted'>{pp.usage_summary(r)}</p>"
-            f"<b>Track record (out-of-sample)</b>{pp.render_track_record(rec)}"
-            f"{pp.render_drivers(drivers)}"
-            f"{('<b>News</b>' + news_html) if news_html else ''}"
-            f"</details>"
-        )
-    parts.append(f"<p class='muted'>{len(panels)} players with something to show.</p>")
-    parts.append("".join(panels))
-
-    parts.append("<h2>Player news</h2>")
-    if news.height == 0:
+        if float(r.get("p_active") or 0) >= 0.5:
+            try:
+                drivers = predictor.explain_row(df.filter(pl.col("player_id") == pid), shap_target)
+            except Exception as exc:  # noqa: BLE001 — a panel without drivers is fine; silence is not
+                logger.warning("SHAP drivers unavailable for %s (%s): %s", pid, shap_target, exc)
+        label = f"Track record ({source})" if rec.height else "Track record"
         parts.append(
-            "<p class='muted'>No archived news resolved to a rostered skill player. Run "
-            "<code>gridiron ingest --seasons &lt;year&gt; --sources news</code> to pull the "
-            "feeds.</p>"
+            f"<template id='tpl-{_esc(pid)}'>"
+            f"<div class='player' style='margin-bottom:6px'>{ui.pos_pill(r.get('position'))}"
+            f"<h2 style='margin:0;font-size:20px'>{_esc(r.get('display_name'))}</h2></div>"
+            f"<p class='muted'>{_esc(r['team'])} vs {_esc(r['opponent_team'])}</p>"
+            f"<p>{pp.generate_summary(r, rec)}</p>"
+            f"<p class='muted small'>{pp.usage_summary(r)}</p>"
+            f"<h3>{label}</h3>{pp.render_track_record(rec)}"
+            f"{pp.render_drivers(drivers)}"
+            f"<p class='muted small'>Drivers shown for {_esc(_TARGET_LABELS[shap_target].lower())}.</p>"
+            f"{('<h3>News</h3>' + _news_block(pid, news)) if has_news else ''}"
+            f"</template>"
         )
-    else:
-        named = news.join(
-            con.execute("SELECT gsis_id, display_name FROM players").pl(),
-            on="gsis_id", how="left",
-        )
+    return "".join(parts)
+
+
+def build_report(season: int, week: int, con: duckdb.DuckDBPyConnection, out_path: Path,
+                 log_forward: bool = True, fantasy: bool = True) -> Path:
+    from gridiron.fantasy import scoring, td_estimate
+
+    df = load_week(con, season, week)
+    if df.height == 0:
+        raise ValueError(f"no feature rows for {season} week {week} — run `gridiron features` first")
+    df = df.filter(pl.col("position").is_in(["QB", "RB", "WR", "TE"]))
+    predictor = Predictor.load()
+    generated_at = datetime.now(UTC)
+    state = week_state(con, season, week)
+    injury = _injury_state(con, season, week, state["teams"])
+    bene = _beneficiary_rows(con, season, week)
+    news, overrides = load_player_news(con, season)
+    upcoming = next_unplayed_week(con, season)
+    td_coefs = td_estimate.fit(con, season)
+    leagues = _fantasy(con, season, week, df, predictor, td_coefs) if fantasy else {}
+    league_rules = next((v["rules"] for v in leagues.values() if "rules" in v), None)
+    rules = league_rules or scoring.default_rules("no league connected")
+
+    # ---- projections for every skill player ------------------------------------------
+    T = ("receiving_yards", "rushing_yards", "receptions")
+    proj = df.with_columns(
+        [pl.Series(f"a_{t}", predictor.predict_active_mean(df, t)) for t in T]
+        + [pl.Series("td_est", td_estimate.estimate(td_coefs, df))]
+    )
+    p = rules.points
+    proj = proj.with_columns(
+        (pl.col("a_receptions") * p["reception"] + pl.col("a_receiving_yards") * p["rec_yd"]
+         + pl.col("a_rushing_yards") * p["rush_yd"] + pl.col("td_est") * 0.5 * (p["rush_td"] + p["rec_td"])).alias("pts_if_plays")
+    ).with_columns((pl.col("pts_if_plays") * pl.col("p_active").fill_null(0.0)).alias("exp_pts"))
+    proj = proj.sort("exp_pts", descending=True)
+    probs = {t: {th: predictor.predict_over(proj, t, float(th)) for th in _THRESHOLDS[t]} for t in T}
+
+    has_news = set(news["gsis_id"].to_list()) if news.height else set()
+
+    def news_mark(pid: str) -> str:
+        return f" <a class='newsflag' href='#news-{_esc(pid)}'>news</a>" if pid in has_news else ""
+
+    # ---- views ------------------------------------------------------------------------
+    views: list[str] = []
+    final_all = state["n_games"] and state["n_final"] == state["n_games"]
+    week_chip = (
+        "<span class='chip bad'><span class='dot'></span>Week played</span>" if final_all else
+        f"<span class='chip warn'><span class='dot'></span>{state['n_final']}/{state['n_games']} games final</span>" if state["n_final"] else
+        "<span class='chip good'><span class='dot'></span>Upcoming</span>"
+    )
+    inj_tone = "bad" if not injury["teams_with"] else "warn" if injury["teams_without"] else "good"
+    inj_chip = f"<span class='chip {inj_tone}'><span class='dot'></span>Injury reports {len(injury['teams_with'])}/{len(state['teams'])}</span>"
+
+    # Dashboard
+    dash = [f"<section class='view' id='v-dashboard' data-title='Dashboard'><h2>{season} Week {week}</h2>"
+            "<p class='lede'>This model's own projections and calibrated probabilities — no posted lines, no "
+            "expected value, no picks. Every number here comes with its measured track record.</p>"]
+    if final_all:
+        dash.append(ui.callout("bad", f"<b>Week {week} has been played</b> — every game is final in the data on disk. "
+                    + (f"The next unplayed week is <b>{upcoming}</b>; run <code>make weekly</code>." if upcoming else "")))
+    elif upcoming is not None and week != upcoming:
+        dash.append(ui.callout("warn", f"<b>Not the next week.</b> The next unplayed week is {upcoming}; this board is for week {week}."))
+    if not injury["teams_with"]:
+        dash.append(ui.callout("bad", "<b>No injury designations yet.</b> Every player reads <code>NoReport</code> — this is the "
+                    "everyone-healthy case. Re-run after Friday's report."))
+    elif injury["teams_without"]:
+        dash.append(ui.callout("warn", f"<b>Injury report partial:</b> designations on file for {len(injury['teams_with'])} of "
+                    f"{len(state['teams'])} teams. Still waiting on: {_esc(', '.join(injury['teams_without']))}."))
+    try:
+        cs = json.loads(CALIBRATION_SUMMARY_PATH.read_text())
+        cov = cs["coverage_two_sided_calibrated"]
+        cov_v = " / ".join(f"{cov[t]['coverage'] * 100:.0f}" for t in ("rushing_yards", "receiving_yards", "receptions"))
+        agree = (cs.get("calibrator_agreement") or {}).get("agree")
+    except (FileNotFoundError, KeyError, json.JSONDecodeError):
+        cov_v, agree = "—", None
+    fresh = dict(data_freshness(season, predictor))
+    dash.append("<div class='grid g4' style='margin-bottom:16px'>"
+                + ui.kpi("Week status", f"{state['n_final']}/{state['n_games']}", "games final", "bad" if final_all else "good")
+                + ui.kpi("Injury reports", f"{len(injury['teams_with'])}/{len(state['teams'])}", "teams with designations", inj_tone)
+                + ui.kpi("Interval coverage", f"{cov_v}%", "rush / rec / receptions vs 80% target", "warn")
+                + ui.kpi("Calibration gate", "Agrees" if agree else "Check", "served = validated calibrators", "good" if agree else "bad")
+                + "</div>")
+    # my-team teaser
+    teaser = []
+    for plat, v in leagues.items():
+        if "error" in v:
+            teaser.append(f"<p class='muted'><b>{plat.upper()}</b>: unavailable — {_esc(v['error'])}</p>")
+            continue
+        changes = [r for r in v["lineup"].rows if r["change"]]
+        line = (", ".join(f"start <b>{_esc(r['pick']['name'])}</b>" + (f" over {_esc(r['replaces'])}" if r.get("replaces") else "")
+                          for r in changes) or "your current lineup is already the best by the model")
+        teaser.append(f"<p><b>{_esc(v['team'])}</b> ({plat.upper()}): {line}. <a href='#team'>Open →</a></p>")
+    dash.append(ui.card(f"{ui.icon('team')} My team", "".join(teaser) or "<p class='muted'>No league connected. Run <code>gridiron espn-login</code>.</p>"))
+    tops = []
+    for pos in ("QB", "RB", "WR", "TE"):
+        sub = proj.filter(pl.col("position") == pos).head(6)
+        rows = "".join(
+            f"<tr><td class='rank'>{i + 1}</td>{ui.player_cell(r['player_id'], r['display_name'], pos, r['team'], r['opponent_team'], ui.status_tag(r['report_status']))}"
+            f"{ui.num(r['exp_pts'])}</tr>" for i, r in enumerate(sub.iter_rows(named=True)))
+        tops.append(ui.card(f"Top {pos}", f"<div class='tablewrap'><table class='t'><thead><tr><th class='l'>#</th><th class='l'>Player</th><th>Exp pts</th></tr></thead><tbody>{rows}</tbody></table></div>"))
+    dash.append("<div class='grid g2'>" + "".join(tops) + "</div>")
+    dash.append(ui.card("Data as of", "<ul class='small'>" + "".join(f"<li>{_esc(k)}: <b>{_esc(v or 'missing')}</b></li>" for k, v in fresh.items()) + "</ul>"))
+    dash.append("</section>")
+    views.append("".join(dash))
+
+    # My team
+    team = ["<section class='view' id='v-team' data-title='My Team — Start/Sit'><h2>Start / Sit</h2>"
+            "<p class='lede'>Best RB/WR/TE/flex lineup from your roster by expected points under your league's scoring. "
+            "Expected = P(active) × points if he plays. QB, K and D/ST are not compared — not modelled.</p>"]
+    if not leagues:
+        team.append(ui.callout("info", "Fantasy leagues were not read for this build."))
+    for plat, v in leagues.items():
+        if "error" in v:
+            team.append(ui.card(f"{plat.upper()}", ui.callout("warn", f"Source unavailable — {_esc(v['error'])}")))
+            continue
+        res = v["lineup"]
+        rows = []
+        slot_order = {k: i for i, k in enumerate(("QB", "RB", "WR", "TE", "RB/WR", "WR/TE", "FLEX", "OP", "D/ST", "K"))}
+        for r in sorted(res.rows, key=lambda r: slot_order.get(r["slot"], 99)):
+            pk = r["pick"] or {}
+            pr = pk.get("proj") or {}
+            cls = " class='change'" if r["change"] else ""
+            tag = "<span class='tag new'>START</span>" if r["change"] else ""
+            if pk.get("gsis_id") and pr:
+                pc = ui.player_cell(pk["gsis_id"], pk.get("name"), pk.get("position"), pr.get("team"), pr.get("opponent_team"), ui.status_tag(pr.get("report_status")) + tag)
+            else:
+                pc = f"<td class='l'><div class='player'>{ui.pos_pill(pk.get('position'))}<b>{_esc(pk.get('name') or '—')}</b></div></td>"
+            note = _esc(r["note"]) + (f" Bench {_esc(r['replaces'])}." if r.get("replaces") else "")
+            rows.append(f"<tr{cls}><td class='l'><span class='pos flex'>{_esc(r['slot'])}</span></td>{pc}"
+                        f"{ui.num(pr.get('expected_pts'))}{ui.num(pr.get('p_active'), '{:.0%}')}"
+                        f"{ui.num(pr.get('td_est'), '{:.2f}')}<td class='l muted small'>{note}</td></tr>")
+        bench = [b for b in res.bench if b.get("proj")]
+        brow = "".join(
+            f"<tr>{ui.player_cell(b['gsis_id'], b['name'], b.get('position'), b['proj'].get('team'), b['proj'].get('opponent_team'), ui.status_tag(b['proj'].get('report_status')))}"
+            f"{ui.num(b['proj']['expected_pts'])}{ui.num(b['proj']['p_active'], '{:.0%}')}</tr>"
+            for b in sorted(bench, key=lambda b: -b["proj"]["expected_pts"]))
+        body = (f"<p class='muted small'>Scoring: {_esc(v['rules'].label())}</p>"
+                + ui.table(f"lineup-{plat}", [("Slot", "l"), ("Player", "l"), ("Exp pts", ""), ("P(active)", ""), ("TD est", ""), ("Note", "l")], rows)
+                + "<h3 style='margin-top:16px'>Bench</h3>"
+                + ui.table(f"bench-{plat}", [("Player", "l"), ("Exp pts", ""), ("P(active)", "")], [brow])
+                + "".join(f"<p class='muted small'>{_esc(n)}</p>" for n in res.notes + v["rules"].notes))
+        team.append(ui.card(f"{_esc(v['team'])} <span class='muted'>· {plat.upper()}</span>", body))
+    team.append(ui.callout("info", f"<b>{_esc(td_estimate.LABEL)}.</b> Yards and receptions come from the calibrated model; the TD term does not."))
+    team.append("</section>")
+    views.append("".join(team))
+
+    # Waivers
+    wv_ = ["<section class='view' id='v-waivers' data-title='Waiver Wire'><h2>Waiver wire</h2>"
+           "<p class='lede'>Players nobody in your league rosters, ranked by this model's expected points, next to expert consensus. "
+           "<b>Edge</b> = consensus rank minus model rank within this pool; positive means the model likes him more.</p>"]
+    any_w = False
+    for plat, v in leagues.items():
+        if "error" in v:
+            continue
+        any_w = True
+        w = v["waivers"]
+        if w.height == 0:
+            wv_.append(ui.card(plat.upper(), "<p class='muted'>Nothing under the availability threshold.</p>"))
+            continue
+        rows = []
+        for i, r in enumerate(w.iter_rows(named=True)):
+            edge = r.get("edge_vs_consensus")
+            rows.append(
+                f"<tr data-pos='{_esc(r['position'])}'><td class='rank'>{i + 1}</td>"
+                f"{ui.player_cell(r['player_id'], r['display_name'], r['position'], r['team'], r['opponent_team'], ui.status_tag(r.get('report_status')))}"
+                f"{ui.num(r['model_pts'])}{ui.num(r.get('p_active'), '{:.0%}')}{ui.num(r.get('player_owned_avg'), '{:.0f}%')}"
+                f"<td>{_esc(r.get('pos_rank') or '—')}</td><td>{_esc(r.get('start_sit_grade') or '—')}</td>"
+                f"{ui.num(edge, '{:+.0f}')}</tr>")
+        wv_.append(ui.card(f"{_esc(v['team'])} <span class='muted'>· {plat.upper()}</span>",
+                           ui.toolbar(f"waivers-{plat}") + ui.table(f"waivers-{plat}", [("#", "l"), ("Player", "l"), ("Exp pts", ""), ("P(active)", ""), ("Rostered", ""), ("ECR", ""), ("Grade", ""), ("Edge", "")], rows)
+                           + "".join(f"<p class='muted small'>{_esc(n)}</p>" for n in v["wnotes"])))
+    if not any_w:
+        wv_.append(ui.callout("info", "Connect a league (<code>gridiron espn-login</code>) to see players available in your league."))
+    wv_.append("</section>")
+    views.append("".join(wv_))
+
+    # Projections
+    rows = []
+    for i, r in enumerate(proj.iter_rows(named=True)):
+        rows.append(
+            f"<tr data-pos='{_esc(r['position'])}'><td class='rank'>{i + 1}</td>"
+            f"{ui.player_cell(r['player_id'], r['display_name'], r['position'], r['team'], r['opponent_team'], ui.status_tag(r['report_status']) + news_mark(r['player_id']))}"
+            f"{ui.num(r['exp_pts'])}{ui.num(r['p_active'], '{:.0%}')}"
+            f"{ui.num(r['a_receptions'])}{ui.num(r['a_receiving_yards'])}{ui.num(r['a_rushing_yards'])}{ui.num(r['td_est'], '{:.2f}')}</tr>")
+    views.append(
+        "<section class='view' id='v-projections' data-title='Projections'><h2>Projections</h2>"
+        f"<p class='lede'>Every rostered skill player. <b>Exp pts</b> folds in his chance of playing. "
+        f"Scoring: {_esc(rules.label())}. QB passing is not modelled, so QB points are rushing-only.</p>"
+        + ui.toolbar("proj") + ui.table("proj", [("#", "l"), ("Player", "l"), ("Exp pts", ""), ("P(active)", ""), ("Rec", ""), ("Rec yds", ""), ("Rush yds", ""), ("TD est", "")], rows)
+        + "</section>")
+
+    # Probabilities
+    prob_cards = []
+    for t in T:
+        allowed = _POSITIONS_FOR[t]
+        sub_idx = [i for i, ppos in enumerate(proj["position"].to_list()) if ppos in allowed]
+        order = sorted(sub_idx, key=lambda i: -proj[f"a_{t}"][i])[:_TOP_N]
+        prow = []
+        for i in order:
+            r = proj.row(i, named=True)
+            cells = "".join(ui.prob_cell(float(probs[t][th][i])) for th in _THRESHOLDS[t])
+            prow.append(f"<tr data-pos='{_esc(r['position'])}'>"
+                        f"{ui.player_cell(r['player_id'], r['display_name'], r['position'], r['team'], r['opponent_team'], ui.status_tag(r['report_status']))}"
+                        f"{cells}</tr>")
+        heads = [("Player", "l")] + [(f"P(>{th})", "") for th in _THRESHOLDS[t]]
+        segs = ("ALL", *allowed)
+        prob_cards.append(ui.card(_TARGET_LABELS[t], ui.toolbar(f"prob-{t}", segs, search=False) + ui.table(f"prob-{t}", heads, prow)))
+    views.append(
+        "<section class='view' id='v-probabilities' data-title='Probabilities'><h2>Threshold probabilities</h2>"
+        f"<p class='lede'>Calibrated P(X &gt; t), unconditional (a scratch loses the question). {_coverage_line()}. "
+        "<i>excl.</i> = not served (TE receptions below 2.5, D-0036).</p>" + "".join(prob_cards) + "</section>")
+
+    # News & injuries
+    nv = ["<section class='view' id='v-news' data-title='Injuries & News'><h2>Injuries &amp; news</h2>"
+          "<p class='lede'>Injury designations feed the model. News is shown for reading only — live, unvalidated, never a feature.</p>"]
+    nv.append(ui.card("Injury report by team",
+              f"<p><b>Designations on file:</b> {_esc(', '.join(injury['teams_with']) or 'none yet')}</p>"
+              f"<p class='muted'><b>Waiting on:</b> {_esc(', '.join(injury['teams_without']) or '—')}</p>"))
+    if overrides.height:
+        nv.append(ui.card("News-reported designations <span class='muted'>· not priced by the model</span>", "".join(
+            f"<p><span class='tag out'>{_esc(o['designation'])}</span> <a href='{_safe_href(o.get('url'))}' target='_blank' rel='noopener noreferrer'>"
+            f"{_esc(str(o.get('title'))[:120])}</a> <span class='muted small'>{_esc(o.get('source'))}</span></p>"
+            for o in overrides.head(20).iter_rows(named=True))))
+    if news.height:
+        named = news.join(con.execute("SELECT gsis_id, display_name FROM players").pl(), on="gsis_id", how="left")
         blocks = []
         for pid, grp in named.group_by("gsis_id"):
             pid = pid[0] if isinstance(pid, tuple) else pid
-            nm = grp["display_name"][0] or pid
-            # `open` by default: a fragment jump into a collapsed <details> lands on a
-            # summary with nothing under it in several browsers, which reads as a broken
-            # link. Visible content beats tidy.
-            blocks.append(
-                f"<details class='newsitem' id='news-{_esc(pid)}' open><summary>{_esc(nm)} "
-                f"<span class='src'>({grp.height})</span></summary>"
-                f"{_news_block(pid, named)}</details>"
-            )
-        parts.append(
-            f"<p class='muted'>{news.height} archived items resolved to "
-            f"{named['gsis_id'].n_unique()} players. Matching is rules-and-regex first; "
-            f"roughly half of NFL headlines are team or league news with no individual "
-            f"player, so they resolve to nobody by design rather than being dropped.</p>"
-            + "".join(sorted(blocks))
-        )
-
-    parts.append("<h2>Beneficiary signals</h2>")
-    if bene.height == 0:
-        parts.append(
-            "<p class='muted'>None for this week. Beneficiary signals fire when a player "
-            "with a real trailing role is ruled <code>Out</code> or <code>Doubtful</code>, "
-            "and route his carries, targets and red-zone work separately — they go to "
-            "different teammates more often than not. With no injury report published, "
-            "there is nothing to route.</p>"
-        )
+            blocks.append(f"<details class='newsitem' id='news-{_esc(pid)}'><summary>{_esc(grp['display_name'][0] or pid)} "
+                          f"<span class='muted small'>({grp.height})</span></summary>{_news_block(pid, named)}</details>")
+        nv.append(ui.card(f"Player news <span class='muted'>· {news.height} items, {named['gsis_id'].n_unique()} players</span>", "".join(sorted(blocks))))
     else:
-        rows = "".join(
-            f"<tr><td class='left'>{_esc(r['beneficiary_name'])}</td>"
-            f"<td class='left'>{_esc(r['absent_name'])}</td>"
-            f"<td class='left'>{_esc(r['work_type'])}</td>"
-            f"<td>{float(r['expected_uplift']):.3f}</td>"
-            f"<td>{float(r['confidence']):.2f}</td></tr>"
-            for r in bene.head(30).iter_rows(named=True)
-        )
-        parts.append(
-            "<table><thead><tr><th>Beneficiary</th><th>Absent</th><th>Work type</th>"
-            "<th>Expected uplift</th><th>Confidence</th></tr></thead>"
-            f"<tbody>{rows}</tbody></table>"
-        )
+        nv.append(ui.card("Player news", "<p class='muted'>No archived news resolved to a rostered skill player.</p>"))
+    nv.append("</section>")
+    views.append("".join(nv))
 
-    parts.append(
-        "<footer>Generated by <code>gridiron report</code>. Static HTML — no server "
-        "required, by design. Research and analysis only: this produces projections, not "
-        "stake sizing, and does not connect to any sportsbook."
-        "</footer></body></html>"
+    # Beneficiaries
+    brows = [f"<tr><td class='l'>{_esc(r['beneficiary_name'])}</td><td class='l'>{_esc(r['absent_name'])}</td>"
+             f"<td class='l'>{_esc(r['work_type'])}</td>{ui.num(float(r['expected_uplift']) * 100, '{:+.1f} pts')}{ui.num(float(r['confidence']), '{:.2f}')}</tr>"
+             for r in bene.head(60).iter_rows(named=True)]
+    views.append(
+        "<section class='view' id='v-beneficiaries' data-title='Beneficiaries'><h2>Who absorbs the work</h2>"
+        "<p class='lede'>When a player with a real role is listed Out or Doubtful, his carries, targets and red-zone work are routed "
+        "to teammates who historically absorbed them — learned only from earlier weeks.</p>"
+        + (ui.table("bene", [("Beneficiary", "l"), ("Absent", "l"), ("Work", "l"), ("Share uplift", ""), ("Confidence", "")], brows)
+           if brows else ui.callout("info", "None this week — no Out/Doubtful player with a learned pair yet."))
+        + "</section>")
+
+    # Model
+    views.append(
+        "<section class='view' id='v-model' data-title='Model & Methodology'><h2>Model &amp; methodology</h2>"
+        "<p class='lede'>How honest these numbers have been, measured walk-forward over 10 seasons.</p>"
+        + ui.card("Measured weaknesses", f"<p>{_coverage_line()}.</p><p>TE receptions below 2.5 is not served (D-0036). "
+                  "QB rushing at 19.5 is a named weak slice. Touchdowns use an unvalidated red-zone estimate.</p>"
+                  "<p>Full detail: <a href='calibration.html'>calibration report</a> · <code>AUDIT.md</code> · <code>DECISIONS.md</code>.</p>")
+        + ui.card("What this is not", "<p>No posted lines, no expected value, no claim of edge, no stake sizing. "
+                  "Research and analysis only; nothing connects to a sportsbook.</p>")
+        + "</section>")
+
+    # ---- player drawer content ----------------------------------------------------------
+    forward = fl.load_latest()
+    oos = pp.load_oos(OOS_PREDICTIONS_PATH)
+    live_actuals = pp.load_live_actuals(con, season)
+    played_team_weeks = {
+        (int(r[0]), str(r[1]))
+        for r in con.execute(
+            """SELECT week, home_team FROM schedules WHERE season = ? AND game_type = 'REG' AND result IS NOT NULL
+               UNION ALL SELECT week, away_team FROM schedules WHERE season = ? AND game_type = 'REG' AND result IS NOT NULL""",
+            [season, season]).fetchall()
+    }
+    templates = _player_templates(proj, predictor, con, season, news, forward, oos, live_actuals, played_team_weeks)
+
+    nav = [("dashboard", "Dashboard", "dashboard", ""),
+           ("#group", "Fantasy", "", ""),
+           ("team", "My Team", "team", ""), ("waivers", "Waiver Wire", "waivers", ""),
+           ("#group", "Projections", "", ""),
+           ("projections", "Projections", "projections", str(proj.height)),
+           ("probabilities", "Probabilities", "probabilities", ""),
+           ("#group", "Context", "", ""),
+           ("news", "Injuries & News", "news", str(news.height) if news.height else ""),
+           ("beneficiaries", "Beneficiaries", "beneficiaries", str(bene.height) if bene.height else ""),
+           ("model", "Model & Method", "model", "")]
+    page = ui.shell(
+        f"Gridiron — {season} Week {week}",
+        f"{season} · Week {week} · generated {generated_at.strftime('%a %b %d, %H:%M UTC')}",
+        nav, views, week_chip + inj_chip, templates,
+        "Static page · no server · research only.<br>Re-run <code>make weekly</code> after Friday's injury report.",
     )
-
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("".join(parts), encoding="utf-8")
+    out_path.write_text(page, encoding="utf-8")
+    if log_forward:
+        n = _log_forward(df, predictor, con, season, week, generated_at)
+        logger.info("forward log: %d pre-kickoff rows appended", n)
     return out_path
 
 

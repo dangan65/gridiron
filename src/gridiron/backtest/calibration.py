@@ -35,6 +35,7 @@ import scipy.stats as st
 
 from gridiron.models import baseline as bl
 from gridiron.models import calibrate as calib
+from gridiron.models import compose
 from gridiron.models import dataset as ds
 from gridiron.models import distribution as dist_mod
 from gridiron.models import quantile as qm
@@ -47,14 +48,16 @@ logger = logging.getLogger("gridiron.backtest.calibration")
 YARDS_TARGETS = ("rushing_yards", "receiving_yards")
 ALL_TARGETS = ("rushing_yards", "receiving_yards", "receptions")
 
-# Dense threshold grids — "the book posts 45.5, not p50." Step 5 for yards (19.5-99.5,
-# 17 points), step 1 for receptions (1.5-7.5, 7 points) — both denser than Phase 4's
-# 4-5 point spot check and both centered on where a real prop line actually posts.
-THRESHOLD_GRIDS: dict[str, tuple[float, ...]] = {
-    "rushing_yards": tuple(t + 0.5 for t in range(19, 100, 5)),
-    "receiving_yards": tuple(t + 0.5 for t in range(19, 100, 5)),
-    "receptions": (1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5),
-}
+# Dense threshold grids — "the book posts 45.5, not p50." Shared with training's
+# calibrator pool (calibrate.CALIBRATION_THRESHOLDS), so the gate and production fit
+# their calibrators from the same thresholds (AUDIT.md H3).
+THRESHOLD_GRIDS: dict[str, tuple[float, ...]] = calib.CALIBRATION_THRESHOLDS
+
+#: ``P(X > t | active, not used)`` tables, one per scored season, each fit on that
+#: fold's training seasons only (``run_dense_walk_forward``). Module state because the
+#: composed survival is evaluated at arbitrary ``t`` (bisection for interval coverage)
+#: by many functions; a season with no table contributes a zero term.
+_NOTUSED_BY_SEASON: dict[int, compose.NotUsedTable] = {}
 
 # Position groupings reported per target — **imported from models/calibrate.py, not
 # hand-maintained here.** This used to be a parallel, hand-written dict; it is now
@@ -104,7 +107,7 @@ def run_dense_walk_forward(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
     population is every row the availability model is eligible to score, exactly what
     the composed-probability contract prices."""
     lo, hi = ds.full_history_range(con)
-    full_df = ds.load_modeling_frame(con, lo, hi).sort(["player_id", "season", "week"])
+    full_df = ds.load_modeling_frame(con, lo, hi).sort(["season", "week", "player_id"])  # chronological: B14
     full_df, feature_names = ds.encode_features(full_df)
     full_df = stage1.compute_active_used_prob(full_df)
     for target in ALL_TARGETS:
@@ -118,6 +121,7 @@ def run_dense_walk_forward(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
 
     seasons = sorted(full_df["season"].unique().to_list())
     out_frames: list[pl.DataFrame] = []
+    _NOTUSED_BY_SEASON.clear()
 
     for i, test_season in enumerate(seasons):
         if i == 0:
@@ -132,6 +136,7 @@ def run_dense_walk_forward(con: duckdb.DuckDBPyConnection) -> pl.DataFrame:
 
         X_test = test_df.select(feature_names).to_numpy().astype(float)
         cols: dict[str, np.ndarray | list] = {}
+        _NOTUSED_BY_SEASON[int(test_season)] = compose.fit_notused_table(train_df)
 
         for target in YARDS_TARGETS:
             X_train = qm.build_design_matrix(train_used, feature_names)
@@ -181,14 +186,26 @@ def _nb_survival_from_mu(mu: np.ndarray, alpha: np.ndarray, t) -> np.ndarray:
     return st.nbinom.sf(k, r, p)
 
 
+def _notused_term(df: pl.DataFrame, target: str, t=None, mean: bool = False) -> np.ndarray:
+    out = np.zeros(df.height, dtype=float)
+    seasons = df["season"].to_numpy()
+    positions = df["position"].to_numpy()
+    tt = None if t is None else np.broadcast_to(np.asarray(t, dtype=float), (df.height,))
+    for season in np.unique(seasons):
+        m = seasons == season
+        table = _NOTUSED_BY_SEASON.get(int(season))
+        if mean:
+            out[m] = compose.notused_mean(table, target, positions[m])
+        else:
+            out[m] = compose.notused_survival(table, target, positions[m], tt[m])
+    return out
+
+
 def composed_survival(df: pl.DataFrame, target: str, t) -> np.ndarray:
     """Vectorized **raw** composed ``P(X > t)`` for every row of ``df`` — the pre-
-    calibration quantity, i.e. what ``Predictor.predict_over`` computed before the
-    Phase 4 calibration-layer fix landed. Kept and reported throughout this module
-    because it is how a reader sees whether the calibration layer is contributing
-    anything at all — see ``composed_survival_calibrated`` for the quantity Phase 6
-    would actually price from."""
-    p_active_used = df["p_active_used"].to_numpy()
+    calibration quantity, through ``compose.compose_over`` (the same function training
+    and ``Predictor`` use). Reported alongside the calibrated quantity so a reader can
+    see what the calibration layer contributes."""
     if target == "receptions":
         mu = df["receptions__mu"].to_numpy()
         alpha = df["receptions__alpha"].to_numpy()
@@ -196,7 +213,9 @@ def composed_survival(df: pl.DataFrame, target: str, t) -> np.ndarray:
     else:
         grid = np.stack(df[f"{target}__grid"].to_list())
         surv = qm.yards_survival(grid, t)
-    return p_active_used * surv
+    return compose.compose_over(
+        df["p_active"].to_numpy(), df["p_used_given_active"].to_numpy(), surv, _notused_term(df, target, t)
+    )
 
 
 def composed_survival_calibrated(
@@ -281,7 +300,49 @@ def fit_walk_forward_calibrators(df: pl.DataFrame) -> dict[int, dict[str, dict[s
                     if mask.any():
                         pool[target][group].extend(zip(p_raw[mask].tolist(), label[mask].tolist(), strict=True))
 
+    # The pool after every scored season — what production's calibrator should be fit
+    # on (train.fit_production_calibrators does the same from its own walk-forward).
+    # Not used for scoring (it has seen every season); used only to check that the
+    # served calibrators are the ones this gate validates the method of.
+    final: dict[str, dict[str, dict]] = {t: {} for t in ALL_TARGETS}
+    for target in ALL_TARGETS:
+        for group in calib.calibration_groups_for(target):
+            group_pool = pool[target][group]
+            if len(group_pool) >= 300:
+                arr = np.array(group_pool)
+                final[target][group], _ = calib.select_and_fit(arr[:, 0], arr[:, 1], min_n=300)
+            else:
+                final[target][group] = dict(calib.IDENTITY_CALIBRATOR)
+    calibrators_by_season[FINAL_POOL] = final  # type: ignore[index]
+
     return calibrators_by_season
+
+
+#: Key in ``fit_walk_forward_calibrators``' result holding the full-pool calibrators.
+FINAL_POOL = "final_pool"
+
+
+def production_calibrator_agreement(gate_final: dict, production: dict) -> dict:
+    """Does production serve the calibrators this gate's method produces? Compares each
+    (target, group) on a dense probe: same method, and max |diff| of the maps. Replaces
+    reliance on the wiring check, which only confirms ``Predictor`` applies whatever it
+    loads (AUDIT.md H3)."""
+    probe = np.linspace(0.0, 1.0, 201)
+    rows = []
+    for target in ALL_TARGETS:
+        for group in calib.calibration_groups_for(target):
+            g = gate_final.get(target, {}).get(group, calib.IDENTITY_CALIBRATOR)
+            pcal = production.get(target, {}).get(group, calib.IDENTITY_CALIBRATOR)
+            diff = float(np.max(np.abs(calib.apply_calibrator(g, probe) - calib.apply_calibrator(pcal, probe))))
+            rows.append({
+                "target": target, "position_group": group,
+                "gate_method": g.get("method"), "production_method": pcal.get("method"),
+                "max_abs_diff": diff,
+            })
+    worst = max((r["max_abs_diff"] for r in rows), default=0.0)
+    same_methods = all(r["gate_method"] == r["production_method"] for r in rows)
+    return {"rows": rows, "max_abs_diff": worst, "same_methods": same_methods,
+            "agree": same_methods and worst <= 0.02}
 
 
 def detect_degenerate_calibrators(
@@ -317,13 +378,12 @@ def detect_degenerate_calibrators(
 
 
 def verify_production_calibration_wiring(con: duckdb.DuckDBPyConnection, n_sample: int = 4000) -> dict:
-    """Loads the real, deployed ``Predictor`` and checks that its calibration wiring
-    matches what the manifest declares — a golden/regression check, not a leakage
-    check: it fails loudly if ``Predictor._apply_calibration`` (position grouping,
-    which calibrator gets applied to which row) ever silently drifts from what
-    ``calib.apply_calibrator`` + ``calib.position_group_for`` would produce when
-    called directly on the same raw probabilities. Uses the most recent season in the
-    warehouse (a real, deterministic slice of production rows, not synthetic data)."""
+    """A **plumbing** test, not evidence about calibration: loads the deployed
+    ``Predictor`` and checks that ``predict_over`` equals its own raw composed
+    probability run through the manifest calibrators by position group, with the
+    ``UNPRICED`` slices blanked. It confirms ``Predictor`` applies what it loads. It
+    cannot tell whether what it loads is what this gate validated — that is
+    ``production_calibrator_agreement`` (AUDIT.md H3)."""
     predictor = dist_mod.Predictor.load()
     max_season = con.execute("SELECT MAX(season) FROM features").fetchone()[0]
     sample = con.sql(
@@ -333,32 +393,26 @@ def verify_production_calibration_wiring(con: duckdb.DuckDBPyConnection, n_sampl
     spot_thresholds = {"rushing_yards": 19.5, "receiving_yards": 19.5, "receptions": 1.5}
     results = {}
     for target, threshold in spot_thresholds.items():
-        encoded, X = predictor._prep(sample)  # intentional: exercising the real prep path, same as predict_over
-        p_active_used = encoded["p_active_used"].to_numpy()
-        if target == "receptions":
-            surv = predictor.receptions_model.survival(X, threshold)
-        else:
-            grid = qm.predict_quantile_grid(predictor.yards_boosters[target], X)
-            surv = qm.yards_survival(grid, threshold)
-        p_raw = p_active_used * surv
-
+        encoded, p_raw = predictor.raw_over(sample, target, threshold)
         positions = encoded["position"].to_numpy()
         pos_groups = np.array([calib.position_group_for(target, p) for p in positions])
         target_calibrators = predictor.calibrators.get(target, {})
-        p_manual_calibrated = p_raw.copy()
+        p_manual = p_raw.copy()
         for group in np.unique(pos_groups):
             mask = pos_groups == group
-            cal_dict = target_calibrators.get(group, calib.IDENTITY_CALIBRATOR)
-            p_manual_calibrated[mask] = calib.apply_calibrator(cal_dict, p_raw[mask])
-
+            p_manual[mask] = calib.apply_calibrator(target_calibrators.get(group, calib.IDENTITY_CALIBRATOR), p_raw[mask])
+        unpriced = dist_mod.unpriced_mask(target, positions, threshold)
         p_production = predictor.predict_over(sample, target, threshold)
-        max_abs_diff = float(np.max(np.abs(p_manual_calibrated - p_production))) if len(p_production) else 0.0
+        priced = ~unpriced
+        max_abs_diff = float(np.max(np.abs(p_manual[priced] - p_production[priced]))) if priced.any() else 0.0
         results[target] = {
             "season_sampled": int(max_season),
             "n": sample.height,
             "threshold": threshold,
             "max_abs_diff_vs_manual_recompute": max_abs_diff,
-            "match": max_abs_diff < 1e-9,
+            "unpriced_rows_blank": bool(np.all(np.isnan(p_production[unpriced]))),
+            "n_unpriced": int(unpriced.sum()),
+            "match": max_abs_diff < 1e-9 and bool(np.all(np.isnan(p_production[unpriced]))),
             "declared_calibrators": {g: c.get("method") for g, c in target_calibrators.items()},
         }
     return results
@@ -482,13 +536,15 @@ def worst_calibration_cells(threshold_cal: dict, target: str, min_n: int = 100) 
 
 
 def point_estimate(df: pl.DataFrame, target: str) -> np.ndarray:
-    p_active_used = df["p_active_used"].to_numpy()
     if target == "receptions":
         cond_mean = df["receptions__mu"].to_numpy()
     else:
         grid = np.stack(df[f"{target}__grid"].to_list())
         cond_mean = qm.yards_mean(grid)
-    return p_active_used * cond_mean
+    return compose.compose_mean(
+        df["p_active"].to_numpy(), df["p_used_given_active"].to_numpy(), cond_mean,
+        _notused_term(df, target, mean=True),
+    )
 
 
 def mae_rmse_table(df: pl.DataFrame, target: str, group_cols: list[str]) -> pl.DataFrame:
@@ -585,7 +641,7 @@ def leakage_audit(con: duckdb.DuckDBPyConnection) -> dict:
         LEFT JOIN player_stats ps
             ON ps.player_id = p.player_id AND ps.season = p.season AND ps.week = p.week AND ps.season_type = 'REG'
         """
-    ).pl().sort(["player_id", "season", "week"])
+    ).pl().sort(["season", "week", "player_id"])  # chronological: B14
     raw = raw.with_columns((pl.col("season") * 100 + pl.col("week")).alias("game_order"))
     raw = raw.with_columns(pl.col("target_share").shift(1).over("player_id").alias("reconstructed_L1"))
     feat = con.sql("SELECT player_id, season, week, target_share_L1 FROM features").pl()
@@ -607,11 +663,11 @@ def leakage_audit(con: duckdb.DuckDBPyConnection) -> dict:
         """
         WITH kickoffs AS (
             SELECT season, week, home_team AS team,
-                   (CAST(gameday AS DATE) + COALESCE(TRY_CAST(gametime AS TIME), TIME '13:00:00')) AT TIME ZONE 'UTC' AS kickoff
+                   (CAST(gameday AS DATE) + COALESCE(TRY_CAST(gametime AS TIME), TIME '13:00:00')) AT TIME ZONE 'America/New_York' AS kickoff
             FROM schedules
             UNION ALL
             SELECT season, week, away_team AS team,
-                   (CAST(gameday AS DATE) + COALESCE(TRY_CAST(gametime AS TIME), TIME '13:00:00')) AT TIME ZONE 'UTC' AS kickoff
+                   (CAST(gameday AS DATE) + COALESCE(TRY_CAST(gametime AS TIME), TIME '13:00:00')) AT TIME ZONE 'America/New_York' AS kickoff
             FROM schedules
         )
         SELECT COUNT(*) AS n_violations
@@ -869,9 +925,11 @@ def score_dense_walk_forward(con: duckdb.DuckDBPyConnection, df: pl.DataFrame) -
 
     logger.info("Phase 5: degenerate-calibrator audit (walk-forward-fit and production)")
     final_walk_forward_calibrators = calibrators_by_season.get(seasons_scored[-1], {}) if seasons_scored else {}
+    gate_final_pool = calibrators_by_season.get(FINAL_POOL, {})
     if dist_mod.MANIFEST_PATH.exists():
         predictor = dist_mod.Predictor.load()
         production_calibrators = predictor.calibrators
+        result["production_calibrator_agreement"] = production_calibrator_agreement(gate_final_pool, production_calibrators)
         try:
             wiring_check = verify_production_calibration_wiring(con)
         except Exception as exc:  # noqa: BLE001 — a wiring-check failure is itself a finding, not a crash
@@ -879,6 +937,7 @@ def score_dense_walk_forward(con: duckdb.DuckDBPyConnection, df: pl.DataFrame) -
     else:
         production_calibrators = {}
         wiring_check = {"error": "no trained artifacts at models/ — run 'gridiron train' first"}
+        result["production_calibrator_agreement"] = {"error": "no trained artifacts", "agree": False}
 
     result["degenerate_calibrator_audit"] = {
         "walk_forward_final_season": detect_degenerate_calibrators(final_walk_forward_calibrators),

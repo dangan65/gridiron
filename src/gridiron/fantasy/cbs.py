@@ -21,6 +21,10 @@ import httpx
 from gridiron.fantasy.credentials import Credentials
 
 logger = logging.getLogger("gridiron.fantasy.cbs")
+# CBS takes the access token as a query parameter, and httpx logs request URLs at INFO.
+# Keep httpx's own logging at WARNING whoever configured the root logger (AUDIT.md E9).
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 BASE = "https://api.cbssports.com/fantasy"
 VERSION = "3.0"

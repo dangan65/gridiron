@@ -72,6 +72,7 @@ from sklearn.linear_model import LogisticRegression
 from gridiron.signals import availability as av
 from gridiron.signals.availability import (
     _full_history_range,
+    completed_team_weeks_sql,
     load_kickoffs,
     load_population,
     load_report_status,
@@ -116,10 +117,16 @@ def load_trailing_usage_shares(con: duckdb.DuckDBPyConnection, lo: int, hi: int)
     # been played, so every player silently vanished from it when projecting an upcoming
     # week and was scored as having no usage history. It is invisible on history, where
     # the row is always present, and total the moment you project a real Sunday.
+    # Regular season only. `stats` below is REG-only, so a POST roster row joined to
+    # nothing and was coalesced to 0.0: every prior-season playoff team's players
+    # entered week 1 with up to three zero weeks in their trailing share, deflating
+    # p_used by up to 18pp in weeks 1-3 (AUDIT.md A2).
     pop_sql = f"""
-        SELECT DISTINCT gsis_id, season, week
-        FROM rosters_weekly
-        WHERE season BETWEEN {lo} AND {hi} AND gsis_id IS NOT NULL
+        SELECT DISTINCT r.gsis_id, r.season, r.week, done.team IS NOT NULL AS played
+        FROM rosters_weekly r
+        LEFT JOIN ({completed_team_weeks_sql(lo, hi)}) done
+          ON done.season = r.season AND done.week = r.week AND done.team = r.team
+        WHERE r.season BETWEEN {lo} AND {hi} AND r.gsis_id IS NOT NULL AND r.game_type = 'REG'
     """
 
     q = f"""
@@ -134,11 +141,14 @@ def load_trailing_usage_shares(con: duckdb.DuckDBPyConnection, lo: int, hi: int)
                 WHERE season_type = 'REG' AND season BETWEEN {lo} AND {hi}
             )
         )
+        -- 0.0 for a completed game with no stat row; NULL for a game not played
+        -- (upcoming, postponed, cancelled), which the rolling mean skips (D15).
         SELECT pop.gsis_id, pop.season, pop.week,
-               COALESCE(stats.target_share, 0.0) AS target_share,
-               COALESCE(stats.carry_share, 0.0)  AS carry_share
+               CASE WHEN BOOL_OR(pop.played) THEN COALESCE(MAX(stats.target_share), 0.0) END AS target_share,
+               CASE WHEN BOOL_OR(pop.played) THEN COALESCE(MAX(stats.carry_share), 0.0) END AS carry_share
         FROM pop
         LEFT JOIN stats USING (gsis_id, season, week)
+        GROUP BY 1, 2, 3
     """
     shares = con.sql(q).pl().sort(["gsis_id", "season", "week"])
 
@@ -149,12 +159,13 @@ def load_trailing_usage_shares(con: duckdb.DuckDBPyConnection, lo: int, hi: int)
             FROM snap_counts s
             JOIN (SELECT gsis_id, pfr_id FROM players WHERE pfr_id IS NOT NULL) x
               ON x.pfr_id = s.pfr_player_id
-            WHERE s.season BETWEEN {lo} AND {hi}
+            WHERE s.season BETWEEN {lo} AND {hi} AND s.game_type = 'REG'
         )
         SELECT pop.gsis_id, pop.season, pop.week,
-               COALESCE(played.offense_pct, 0.0) AS offense_pct
+               CASE WHEN BOOL_OR(pop.played) THEN COALESCE(MAX(played.offense_pct), 0.0) END AS offense_pct
         FROM pop
         LEFT JOIN played USING (gsis_id, season, week)
+        GROUP BY 1, 2, 3
     """
     snaps = con.sql(xwalk_q).pl().sort(["gsis_id", "season", "week"])
 

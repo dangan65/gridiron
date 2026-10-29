@@ -3,6 +3,13 @@ findings) from the numeric ``result`` dict — every number quoted here is looke
 from the just-computed walk-forward output, not hand-typed, so the prose cannot drift
 from the numbers sitting next to it in the report.
 
+## 2026-10-15 — every sentence derived
+
+The audit found the report still asserting things its data no longer supported:
+"excluded from EV computation in code" (no code did it), a hard-coded "calibration moved
+every target 1-4pp further from 80%", "safe/conservative direction" framing D-0035 bans,
+and instructions to a cancelled Phase 6. Each is now computed or removed.
+
 ## 2026-09-21 rewrite — orchestrator ruling: score the production path
 
 The first pass of this module (and the ``calibration.py`` it read from) measured the
@@ -120,67 +127,71 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
         else "none"
     )
     wiring_ok = "error" not in wiring and all(r["match"] for r in wiring.values())
+    agreement = result.get("production_calibrator_agreement") or {}
+    agree_ok = bool(agreement.get("agree"))
+    if "error" in agreement or not agreement:
+        agree_line = "could not be run (no trained artifacts)"
+    else:
+        agree_line = (
+            f"{'PASSED' if agree_ok else 'FAILED'} — the served calibrators "
+            f"{'use the same method as' if agreement.get('same_methods') else 'use a different method from'} "
+            f"this gate's full-pool calibrators in every group, max |diff| across the probe "
+            f"{agreement.get('max_abs_diff', 0.0):.3f} (tolerance 0.020)"
+        )
 
-    # The exclusion paragraph is conditional on the audit actually flagging something.
-    # It was hardcoded at first, and after the degenerate rushing_yards/OTHER calibrator
-    # was fixed (D-0034) the verdict went on asserting "do not price WR/TE rushing" over
-    # an empty flag list, rendering the method as "(none)". A report that states a
-    # conclusion its own data no longer supports is the same class of defect this gate
-    # exists to catch, so the narrative is now derived from the audit rather than
-    # narrated alongside it.
+    def _gap_to_80(c: dict) -> float:
+        return abs(c["coverage"] - 0.80)
+
+    cov_moves = []
+    for t in ts_cal:
+        before, after = _gap_to_80(ts_raw[t]), _gap_to_80(ts_cal[t])
+        word = "narrowed" if after < before - 1e-9 else ("widened" if after > before + 1e-9 else "left unchanged")
+        cov_moves.append(f"{t}: {word} ({(ts_raw[t]['coverage'] - 0.8) * 100:+.1f}pp → {(ts_cal[t]['coverage'] - 0.8) * 100:+.1f}pp vs 80%)")
+    cov_moves_line = "; ".join(cov_moves)
+
+    # The exclusion paragraph is conditional on the audit actually flagging something
+    # (D-0037: derive the narrative from the audit, never narrate alongside it).
     if prod_flags:
         exclusion_html = (
-            f"<br><br><b>One exclusion, found by this pass, not inherited from Phase 4:</b> "
-            f"<b>degenerate production calibrator</b> ({prod_flag_line}) — collapses a genuinely "
-            f"informative raw signal to a near-constant value regardless of input. This gate's own "
-            f"independent walk-forward refit reproduces the collapse from a different pool, so it is "
-            f"structural to how the calibrator is fit on that (heavily imbalanced) group, not a one-off "
-            f"artifact. <b>Do not price that target/position combination from this model until it is "
-            f"fixed.</b> Every other combination's calibrated probability is honest enough to support "
-            f"pricing, with the caveats below."
+            f"<br><br><b>Degenerate production calibrator:</b> {prod_flag_line} — output barely responds to "
+            f"its input across the probe range. <b>Do not price that target/position combination from this "
+            f"model until it is fixed.</b>"
         )
-        verdict_lead = "qualified yes — for the calibrated path, with one named exclusion"
     else:
         exclusion_html = (
-            f"<br><br><b>Degenerate-calibrator audit: clean.</b> Every production calibrator responds to "
-            f"its input across the probe range — no group has collapsed to a near-constant map. This "
-            f"check exists because <code>rushing_yards</code>/<code>OTHER</code> previously fitted a Platt "
-            f"map with positive slope (+0.152) but an intercept (−6.19) deep in the sigmoid's saturated "
-            f"tail, mapping every input onto a 0.0003-wide band around 0.2% — signal destroyed, not "
-            f"corrected, while passing the monotonicity guard. Per-bin MAE cannot catch that on a group "
-            f"whose base rate is near zero, because predicting ~0 everywhere scores well when almost "
-            f"nothing happens; responsiveness needs its own test (D-0034). Calibrated probabilities are "
-            f"honest enough to support pricing for every target/position combination, with the caveats "
-            f"below."
+            "<br><br><b>Degenerate-calibrator audit: clean.</b> Every production calibrator responds to its "
+            "input across the probe range (D-0034)."
         )
-        verdict_lead = "qualified yes — for the calibrated path"
+
+    if not (wiring_ok and agree_ok):
+        verdict_lead = "not passed — production does not serve what this gate validated"
+    elif prod_flags:
+        verdict_lead = "qualified pass — for the calibrated path, with a named exclusion"
+    else:
+        verdict_lead = "qualified pass — for the calibrated path"
 
     verdict_html = (
-        f"<b>Verdict: {verdict_lead}.</b> The composed "
-        f"probability <code>Predictor.predict_over</code> actually serves (raw composed probability run through "
-        f"Phase 4's position-group, walk-forward calibrator) was scored here against every headline metric, "
-        f"across {seasons[0]}-{seasons[-1]} ({len(seasons)} walk-forward seasons), using this gate's own "
-        f"independently-fit, season-safe calibrators — not the production manifest's full-pool calibrator, "
-        f"which would be leakage in a backtest. "
-        f"<br><br><b>Production wiring check:</b> {'PASSED' if wiring_ok else 'FAILED'} — manually recomputing "
-        f"raw survival from the real production boosters and applying the manifest's declared calibrators "
-        f"reproduces <code>Predictor.predict_over</code>'s output "
-        f"{'exactly (max |diff| = 0.0 for every target sampled)' if wiring_ok else '— see the wiring-check section, this is a blocker'}. "
-        f"The gate is exercising what production actually serves. "
+        f"<b>Verdict: {verdict_lead}.</b> The composed probability "
+        f"(<code>models/compose.py</code>, shared by training, this gate and <code>Predictor</code>) run "
+        f"through position-group calibrators was scored against every headline metric across "
+        f"{seasons[0]}-{seasons[-1]} ({len(seasons)} walk-forward seasons), completed games only, using this "
+        f"gate's own season-safe calibrators. "
+        f"<br><br><b>Calibrator agreement:</b> {agree_line}. This is the check that the artifact served is the "
+        f"one validated here (AUDIT.md H3). "
+        f"<br><b>Plumbing check:</b> {'PASSED' if wiring_ok else 'FAILED'} — <code>Predictor.predict_over</code> "
+        f"equals its own raw probability run through the manifest calibrators, with unpriced slices blank. It "
+        f"confirms the predictor applies what it loads, nothing more. "
         f"{exclusion_html}"
-        f"<br><br><b>Standing caveats, ruled by the orchestrator and binding on Phase 6:</b> TE receptions below "
-        f"<code>t=2.5</code> remains under-predicted by 12-14pp after calibration and is <b>excluded from "
-        f"EV computation in code</b>, not by documentation (D-0036). QB rushing, previously off by 11-15pp, "
-        f"is now close to honest. No gap in this report is described as being in a \"safe direction\": "
-        f"<code>P(under) = 1 - P(over)</code>, so an under-predicted over is an over-predicted under, and "
-        f"there is no side of a two-way market that is free to be wrong on (D-0035). "
+        f"<br><br><b>Not served:</b> TE receptions below <code>t=2.5</code> (D-0036). "
+        f"<code>Predictor.predict_over</code> returns no number for it; the board shows it as excluded. "
+        f"No gap in this report is described as being in a favourable direction: "
+        f"<code>P(under) = 1 - P(over)</code>, so an under-predicted over is an over-predicted under (D-0035). "
         f"<br><br><b>Interval coverage</b> (two-sided, the honest test — see the methodology finding below): "
-        f"raw {ts_lines_raw}; <b>calibrated {ts_lines_cal}</b> — calibration modestly widened, not closed, the "
-        f"gap to 80% on every target. Naive pooled coverage (not the real test, reported for transparency): "
-        f"{naive_lines_raw}. "
-        f"<br><br>This report establishes calibration only. It makes no claim, and must never be read as making "
-        f"a claim, about beating a posted line — that requires a forward test against real prices, which does "
-        f"not exist yet."
+        f"raw {ts_lines_raw}; <b>calibrated {ts_lines_cal}</b>. Against the 80% target, calibration "
+        f"{cov_moves_line}. A p10-p90 band is never an 80% interval here; quote the measured figure. "
+        f"Naive pooled coverage (not the real test, reported for transparency): {naive_lines_raw}. "
+        f"<br><br>This report establishes calibration only. It makes no claim about beating a posted line — "
+        f"that requires a forward test against real prices, which does not exist."
     )
 
     # ================================================================================
@@ -201,40 +212,19 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
             f"<li><b>{f['target']} / {f['position_group']}</b> ({f['method']}): span {f['output_span']:.5f}</li>"
             for f in wf_flags
         )
+        prod_note = (
+            "The production manifest carries it: <code>Predictor.predict_over</code> serves this map today."
+            if prod_flags
+            else "Seen in this gate's own walk-forward refit only; the production manifest is clean."
+        )
         weak_parts.append(
-            "<div class='finding'><span class='badge high'>HIGH — new, found by this pass</span> "
-            "<b>The production calibrator for rushing_yards/OTHER (WR/TE rushing) is degenerate: it collapses "
-            "a genuinely informative raw signal to a near-constant output.</b> "
-            f"<ul>{rows_html}</ul>"
-            "Direct check on this gate's own re-derivation of the raw signal: among WR/TE rows with 'other "
-            "(WR/TE rushing)' raw <code>P(rushing_yards&gt;19.5)</code> in decile 1 (predicted ~0.14, n=169, "
-            "2017-2025 pooled), the <b>actual rate is 0.142</b> — the raw model correctly identifies a real, "
-            "if rare, subpopulation of WR/TE with legitimate rushing chances (jet sweeps, wildcat, trick "
-            "plays). Decile 4 (predicted ~0.44, n=15) has an actual rate of 0.53. The production calibrator "
-            "maps <i>all</i> of these — decile 0 through decile 5, raw probability 0.001 to 0.58 — to "
-            "approximately the same ~0.13-0.23% output, discarding essentially all of the raw model's "
-            "discrimination for this group. "
-            "<b>Root cause, confirmed by independently reproducing it:</b> this gate's own walk-forward "
-            "calibrator, fit on a completely different pool (this module's dense 17-threshold grid vs. "
-            f"train.py's 4-5 spot thresholds), selected the same degenerate shape in the most recent scored "
-            f"season: <ul>{wf_rows_html}</ul> "
-            "That two independently-built pools produce the same collapse rules out a one-off data quirk. The "
-            "mechanism: <code>calib.select_and_fit</code>'s selection metric (per-bin MAE) is computed on "
-            "<i>post-calibration</i> probability bins. For a group this imbalanced (the overwhelming majority "
-            "of WR/TE rushing rows are correctly near-zero), a calibrator that shrinks everything toward the "
-            "pool's base rate merges the small informative subpopulation into the same giant near-zero bin as "
-            "the true negatives, and the metric rewards this because that bin's average still looks accurate — "
-            "the informative minority's discrimination is destroyed without the selection metric ever "
-            "penalizing it for that. The module's own docstring states 'everything else [outside the flagged "
-            "groups] is priced uncalibrated (identity)' — that intent is <b>not enforced in code</b>: "
-            "<code>select_and_fit</code> is called on the <code>OTHER</code> pool exactly like any other group, "
-            "and can select a real (non-identity) calibrator for a population nobody established evidence on. "
-            "<b>Recommendation:</b> force <code>OTHER</code> groups to identity unconditionally (matching the "
-            "module's own stated intent), or, if a real correction is wanted there, condition the calibration "
-            "pool and the selection metric on the pre-calibration decile so a shrink-to-base-rate calibrator "
-            "cannot hide a destroyed discrimination inside one dominant bin. This is a production-serving bug "
-            "today, not a hypothetical — verified via the wiring check that <code>Predictor.predict_over</code> "
-            "is correctly applying exactly this broken calibrator, not a gate-side artifact.</div>"
+            "<div class='finding'><span class='badge high'>HIGH</span> "
+            "<b>Degenerate calibrator: output barely responds to input.</b> "
+            f"<ul>{rows_html}{wf_rows_html}</ul>{prod_note} "
+            "A calibrator that shrinks everything toward the pool's base rate can still score well on per-bin "
+            "MAE in a heavily imbalanced group, so responsiveness is checked separately (D-0034). "
+            "<b>Recommendation:</b> force that group to identity, or refit with a selection metric conditioned "
+            "on the pre-calibration decile.</div>"
         )
     else:
         weak_parts.append(
@@ -253,14 +243,10 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
         "&ge;10% mass at or below zero), so p10 collapses to exactly 0 for a large majority of rows and the "
         "naive check silently becomes a one-sided test of p90 alone rather than a two-sided 80% interval test. "
         f"Restricted to the minority of rows where p10 &gt; 0: raw {ts_lines_raw}; <b>calibrated {ts_lines_cal}</b>. "
-        "<b>New this pass:</b> calibration did not improve two-sided coverage on any target — it moved every "
-        "target 1-4pp further from 80%, worst on rushing_yards (partly, not entirely, attributable to the "
-        "" + ("degenerate calibrator flagged above; " if (prod_flags or wf_flags) else "") + "receiving_yards and receptions still moved "
-        "1-2pp the wrong way). Calibration was fit to correct point-probability bias at representative "
-        "thresholds, not to preserve or improve interval width — there is no reason it should have helped "
-        "coverage, and it measurably did not. <b>Recommendation:</b> report both the naive and two-sided "
-        "numbers, raw and calibrated, every time; do not assume a calibration layer that fixes threshold bias "
-        "also fixes interval coverage — this pass shows it does not, even modestly regresses it.</div>"
+        f"Effect of calibration on the gap to 80%: {cov_moves_line}. Calibration is fit to correct "
+        "point-probability bias at thresholds, not interval width, so there is no reason to expect it to "
+        "fix coverage. <b>Recommendation:</b> report both the naive and two-sided numbers, raw and "
+        "calibrated, every time.</div>"
     )
 
     # --- D-0032 ---
@@ -281,13 +267,13 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
             "<div class='finding low-sev'><span class='badge low'>LOW — Phase 4's fix confirmed</span> "
             "<b>D-0032, QB rushing yards at t=19.5/34.5.</b> Re-measured raw and calibrated on this phase's "
             f"independent walk-forward: <ul>{rows_html}</ul>"
-            f"Phase 4 reported the fix bringing this range to roughly &plusmn;5pp with one bin at +7.2pp. "
-            f"Independently confirmed: gaps here run "
+            f"Calibrated gaps here run "
             + (f"up to {max_cal_gap:.1%} in magnitude post-calibration" if max_cal_gap is not None else "not directly comparable")
-            + ", consistent with Phase 4's own claim — <b>the QB rushing fix is real, not merely claimed.</b> "
-            "Direction flipped from under- to slightly over-predicting in most cells (the safer direction is "
-            "no longer guaranteed the way it was pre-calibration) but the magnitude is now small. "
-            "<b>Recommendation:</b> accept; QB rushing at these thresholds is honest enough to price.</div>"
+            + "."
+            + (" <b>Recommendation:</b> accept; QB rushing at these thresholds is honest enough to price.</div>"
+               if max_cal_gap is not None and max_cal_gap <= 0.07
+               else " <b>Recommendation:</b> the residual exceeds 7pp in at least one cell — keep QB rushing "
+                    "as a named weak slice.</div>")
         )
     else:
         weak_parts.append(
@@ -321,29 +307,19 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
         if te_cal_gaps_2to5:
             lo_g, hi_g = min(te_cal_gaps_2to5), max(te_cal_gaps_2to5)
             confirm_line = (
-                f"Independently measured calibrated residual across deciles 2-5: {lo_g:+.1%} to {hi_g:+.1%}. "
-                f"Phase 4 reported a 12-14pp residual across the same deciles — "
-                + (
-                    "<b>this matches closely; Phase 4's characterization of this specific residual is confirmed, not just claimed.</b>"
-                    if all(0.10 <= abs(g) <= 0.16 for g in te_cal_gaps_2to5)
-                    else "<b>this is in the same range but not an exact match — treat Phase 4's specific percentage points as approximately, not precisely, right.</b>"
-                )
+                f"Calibrated residual across deciles 2-5: {lo_g:+.1%} to {hi_g:+.1%} "
+                f"(the 2026-09-22 measurement behind D-0036 was 12-14pp)."
             )
         weak_parts.append(
-            "<div class='finding medium-sev'><span class='badge medium'>MEDIUM — confirmed independently, "
-            "improved but not closed</span> "
-            "<b>D-0033/TE receptions at t=1.5: calibration helped, real residual remains.</b> By position at "
+            "<div class='finding medium-sev'><span class='badge medium'>MEDIUM</span> "
+            "<b>D-0033/TE receptions at t=1.5.</b> By position at "
             f"decile 4: <ul>{rows_html}</ul>"
-            f"TE across the full deciles 2-7 at t=1.5, raw vs. calibrated: <ul>{te_rows_html}</ul>"
+            f"TE across deciles 2-7 at t=1.5, raw vs. calibrated: <ul>{te_rows_html}</ul>"
             f"{confirm_line} "
-            "<b>This is the finding the orchestrator most needed independently checked, and it is real: TE receptions at "
-            "low thresholds is not fully fixed.</b> The residual direction is still under-prediction (the "
-            "conservative direction — deflates P(over)), but it is large enough (double digits, pp) that "
-            "pricing a TE receptions-over at 1.5-2.5 from this model materially understates the true "
-            "probability. <b>Recommendation:</b> do not treat TE receptions at these thresholds as fully "
-            "calibrated; Phase 6 should either widen the price band for this specific (target, position, "
-            "threshold-range) combination or flag it visibly rather than presenting a point probability with "
-            "the same confidence as a well-calibrated cell.</div>"
+            "Since D-0053 the composition carries the not-used term (16% of TE weeks over 1.5 receptions come "
+            "from players with fewer than 3 touches, which the old composition priced at zero). "
+            "<b>Status:</b> excluded from serving in code (D-0036) whatever this table shows; lifting the "
+            "exclusion needs a recorded decision based on a gate run like this one.</div>"
         )
 
     # --- corroborating TE receiving_yards signal ---
@@ -355,19 +331,9 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
             for dec, r_raw, r_cal in te_recv_t195_deciles
         )
         weak_parts.append(
-            "<div class='finding low-sev'><span class='badge low'>LOW-MEDIUM — Phase 4's claim is directionally "
-            "right, magnitude runs larger here</span> "
-            "<b>TE receiving_yards at t=19.5.</b> Phase 4 reported this gap 'roughly halved,' residual "
-            f"4-7.5pp. This gate's independent refit: <ul>{rows_html}</ul>"
-            f"Calibration clearly helps (every raw gap shrinks), but the reduction here is {_worst_te_reduction(te_recv_t195_deciles)} "
-            "rather than the 'roughly halved' Phase 4 reported. Both independently-fit pipelines agree "
-            "calibration helps and agree it doesn't fully "
-            "close the gap; they disagree on the precise magnitude of the improvement, most likely because "
-            "each fits its own quantile boosters and its own calibrator pool independently rather than sharing "
-            "either. <b>This is the disagreement-is-itself-a-finding case the orchestrator asked for:</b> treat Phase 4's "
-            "specific 'roughly halved' / '4-7.5pp' language as approximately, not precisely, right — the "
-            "qualitative conclusion (materially improved, not closed) holds up independently; the exact "
-            "percentage does not reproduce bit-for-bit.</div>"
+            "<div class='finding low-sev'><span class='badge low'>LOW-MEDIUM</span> "
+            f"<b>TE receiving_yards at t=19.5.</b> <ul>{rows_html}</ul>"
+            f"Calibration's effect at the worst cell: {_worst_te_reduction(te_recv_t195_deciles)}.</div>"
         )
 
     # --- D-0020, unaffected by this calibrator (a different model) ---
@@ -381,7 +347,7 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
             f"to move. Independent re-derivation (ground-truth label rebuilt fresh from <code>snap_counts</code>): "
             f"predicted {d0020['predicted_mean']:.3f}, actual {d0020['actual_rate']:.3f} "
             f"[{d0020['ci_lo_95']:.3f}, {d0020['ci_hi_95']:.3f}], gap {gap:+.3f}, n={d0020['n']:,}. "
-            f"{'Sign matches D-0020 (under-prediction, the conservative direction).' if gap < 0 else 'Sign has flipped since D-0020 was recorded — re-open.'} "
+            f"{'Sign matches D-0020 (under-prediction).' if gap < 0 else 'Sign has flipped since D-0020 was recorded — re-open.'} "
             "<b>Recommendation:</b> accept as before.</div>"
         )
 
@@ -425,9 +391,11 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
 
     weak_parts.append(
         "<div class='finding low-sev'><span class='badge info'>STRUCTURAL, informational</span> "
-        "<b>Beneficiary uplift has no causal control beyond history-based pairing (D-0021/D-0026).</b> "
-        "Unaffected by this ruling — contributes to stage two, not the composed-probability calibrator. Carried "
-        "as a standing caveat, not declared closed.</div>"
+        "<b>Beneficiary features (D-0052).</b> Triggered by the Out/Doubtful designation and sized from the "
+        "pair's history in strictly earlier weeks, identically for played and unplayed weeks. Before D-0052 a "
+        "historical beneficiary row existed only when the beneficiary's share rose in that same game, so the "
+        "feature encoded the outcome; any gate number from before 2026-10-15 was scored on that leak. "
+        "No INA labels exist before 2019, so these features are zero for 2016-2018.</div>"
     )
 
     findings_html = "\n".join(weak_parts)
@@ -457,26 +425,19 @@ def build_narrative_sections(result: dict) -> tuple[str, str, str]:
 
     open_findings_html = f"""
 <ul>
-<li><b>orchestrator ruling, 2026-09-21</b> — Phase 5's first pass measured the raw composed probability while Phase 4
-had already added a position-group calibration layer to <code>Predictor.predict_over</code>; production served
-a different quantity than the gate measured. This entire pass exists to close that gap: every headline metric
-is now computed raw AND calibrated, on this gate's own walk-forward-safe calibrators (never the leakage-prone
-production ones), plus a production wiring check and a degenerate-calibrator audit added as standing,
-permanent parts of this gate going forward, not a one-time fix.</li>
+<li><b>2026-10-15 audit (AUDIT.md)</b> — this gate was re-run after four fixes that each invalidated the
+previous run: the beneficiary features leaked the outcome (A1 → D-0052); unplayed games were scored as zero
+outcomes in the gate and in the production calibrator pool (H1); the gate fit its calibrators from a different
+threshold pool than production served (H3); and the composition gave zero probability to outcomes from active,
+not-used weeks (H4 → D-0053). Numbers from runs before that date are not comparable.</li>
 <li><b>D-0018 -> D-0019</b> (Phase 2): first-pass P(active) was sent back for a pooled-decile view that
 concealed a 20.8pp miss; the fix was accepted as root-cause after independent re-verification.</li>
-<li><b>D-0027 -> D-0028</b> (Phase 2/4): a null-encodes-the-outcome bug in <code>p_used_given_active</code> was
-found in Phase 4 review and reopened in Phase 2; re-confirmed fresh in this phase's own leakage audit.</li>
-<li><b>D-0032</b> (Phase 4): QB rushing yards at t=19.5/34.5 — Phase 4's calibration fix independently
-confirmed above, not merely taken on claim.</li>
-<li><b>D-0033</b> (Phase 4): low-threshold receptions under-prediction, ruled a stage-two shape property —
-independently re-measured above with a position split; TE residual confirmed still material post-calibration.</li>
+<li><b>D-0027 -> D-0028</b> (Phase 2/4): a null-encodes-the-outcome bug in <code>p_used_given_active</code>;
+re-checked in this gate's leakage audit.</li>
+<li><b>D-0036</b>: TE receptions below t=2.5 is not served, enforced in <code>Predictor.predict_over</code>.</li>
 {degenerate_open_finding}
-<li><b>D-0021's beneficiary causal-control gap</b> was closed by D-0026's controlled-uplift fix, carried here
-as a standing structural caveat, not declared fully resolved by this phase.</li>
 </ul>
-<p class="small">No finding in this Phase 5 pass itself has been overridden by the orchestrator at the time this report was
-generated. Overrides on its findings, if any, will be logged in DECISIONS.md after review.</p>
+<p class="small">Overrides of this report's findings, if any, are logged in DECISIONS.md.</p>
 """
 
     return verdict_html, findings_html, open_findings_html

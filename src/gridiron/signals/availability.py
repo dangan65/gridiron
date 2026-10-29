@@ -174,19 +174,19 @@ def load_active_labels(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.D
 
 
 def load_kickoffs(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
-    """One row per (season, week, team) -> that team's kickoff timestamp. Built from
-    ``schedules.gameday``/``gametime``. ``gametime`` carries no explicit timezone in the
-    warehouse; treated as a naive local-clock timestamp, which is a good-enough proxy
-    for the leakage margins this module needs (multi-hour to multi-day gaps), not a
-    precisely tz-aware instant — documented approximation, not a claimed exact value."""
+    """One row per (season, week, team) -> that team's kickoff as a **naive US/Eastern**
+    timestamp, from ``schedules.gameday``/``gametime`` (nflverse publishes both in ET).
+    ``safe_observed_at`` localizes it to America/New_York before comparing with UTC
+    report timestamps. It used to be labelled UTC, putting every kickoff 4-5 hours early
+    (AUDIT.md A7/D14)."""
     q = f"""
         SELECT season, week, home_team AS team,
                CAST(gameday AS DATE) + COALESCE(TRY_CAST(gametime AS TIME), TIME '13:00:00') AS kickoff
-        FROM schedules WHERE season BETWEEN {lo} AND {hi}
+        FROM schedules WHERE game_type = 'REG' AND season BETWEEN {lo} AND {hi}
         UNION ALL
         SELECT season, week, away_team AS team,
                CAST(gameday AS DATE) + COALESCE(TRY_CAST(gametime AS TIME), TIME '13:00:00') AS kickoff
-        FROM schedules WHERE season BETWEEN {lo} AND {hi}
+        FROM schedules WHERE game_type = 'REG' AND season BETWEEN {lo} AND {hi}
     """
     return con.sql(q).pl()
 
@@ -210,27 +210,54 @@ def safe_observed_at(
        not strictly before its kickoff is discarded in favor of the fallback rather
        than trusted.
 
-    Both cases fall back to "kickoff (or its synthetic stand-in) minus 4 days" — the
-    same convention used when there is simply no injury-report row at all."""
+    A row with no report timestamp falls back to "kickoff (or its synthetic stand-in)
+    minus 4 days". A row whose own report timestamp is **not** strictly before kickoff
+    is **dropped**: it used to be re-timed to the fallback while keeping its
+    designation, which laundered a post-kickoff fact into a pre-kickoff signal
+    (AUDIT.md A7). Kickoffs are US/Eastern (``load_kickoffs``)."""
+    def _et_to_utc(e: pl.Expr) -> pl.Expr:
+        return e.dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null").dt.convert_time_zone("UTC")
+
     df = df.with_columns(
         pl.when(pl.col(kickoff_col).is_not_null())
-        .then(pl.col(kickoff_col).dt.replace_time_zone("UTC"))
+        .then(_et_to_utc(pl.col(kickoff_col)))
         .otherwise(
-            (
+            _et_to_utc(
                 pl.date(pl.col("season"), 9, 7).cast(pl.Datetime("us"))
                 + pl.duration(days=(pl.col("week") - 1) * 7, hours=13)
-            ).dt.replace_time_zone("UTC")
+            )
         )
         .alias("_kickoff_or_anchor")
     )
+    late = pl.col(report_col).is_not_null() & (pl.col(report_col) >= pl.col("_kickoff_or_anchor"))
+    n_late = df.select(late.sum()).item()
+    if n_late:
+        logger.info("dropping %d row(s) whose report timestamp is at or after kickoff", n_late)
+    df = df.filter(~late)
     df = df.with_columns((pl.col("_kickoff_or_anchor") - pl.duration(days=4)).alias("_fallback_observed_at"))
     df = df.with_columns(
-        pl.when(pl.col(report_col).is_not_null() & (pl.col(report_col) < pl.col("_kickoff_or_anchor")))
+        pl.when(pl.col(report_col).is_not_null())
         .then(pl.col(report_col))
         .otherwise(pl.col("_fallback_observed_at"))
         .alias("observed_at")
     )
     return df.drop([kickoff_col, "_kickoff_or_anchor", "_fallback_observed_at", report_col])
+
+
+def completed_team_weeks_sql(lo: int, hi: int) -> str:
+    """``(season, week, team)`` for every regular-season game that has been played.
+
+    Shared by the trailing-share builders: a rostered player with no stat row in a
+    *completed* game had zero involvement (0.0), but in an unplayed, postponed or
+    cancelled game his value is unknown (NULL) and must not drag his trailing mean down
+    (AUDIT.md D15)."""
+    return f"""
+        SELECT season, week, home_team AS team FROM schedules
+        WHERE game_type = 'REG' AND result IS NOT NULL AND season BETWEEN {lo} AND {hi}
+        UNION
+        SELECT season, week, away_team AS team FROM schedules
+        WHERE game_type = 'REG' AND result IS NOT NULL AND season BETWEEN {lo} AND {hi}
+    """
 
 
 def load_trailing_snap_share(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
@@ -252,20 +279,27 @@ def load_trailing_snap_share(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -
     # have been doing all along.
     q = f"""
         WITH xwalk AS (SELECT gsis_id, pfr_id FROM players WHERE pfr_id IS NOT NULL),
+        -- Regular season only, like every other trailing window in the features
+        -- table (D-0016). Without the game_type filter, playoff weeks entered the
+        -- trailing window of the next season's week 1 (AUDIT.md A2).
         pop AS (
-            SELECT DISTINCT r.gsis_id, r.season, r.week
+            SELECT DISTINCT r.gsis_id, r.season, r.week, r.team
             FROM rosters_weekly r
             WHERE r.season BETWEEN {lo} AND {hi}
-              AND r.gsis_id IS NOT NULL
+              AND r.gsis_id IS NOT NULL AND r.game_type = 'REG'
         ),
+        done AS ({completed_team_weeks_sql(lo, hi)}),
         played AS (
-            SELECT x.gsis_id, s.season, s.week, s.offense_pct
+            SELECT x.gsis_id, s.season, s.week, MAX(s.offense_pct) AS offense_pct
             FROM snap_counts s
             JOIN xwalk x ON x.pfr_id = s.pfr_player_id
-            WHERE s.season BETWEEN {lo} AND {hi}
+            WHERE s.season BETWEEN {lo} AND {hi} AND s.game_type = 'REG'
+            GROUP BY 1, 2, 3
         )
-        SELECT pop.gsis_id, pop.season, pop.week, played.offense_pct
+        SELECT pop.gsis_id, pop.season, pop.week,
+               CASE WHEN done.team IS NOT NULL THEN COALESCE(played.offense_pct, 0.0) END AS offense_pct
         FROM pop
+        LEFT JOIN done ON done.season = pop.season AND done.week = pop.week AND done.team = pop.team
         LEFT JOIN played
           ON played.gsis_id = pop.gsis_id
          AND played.season  = pop.season
@@ -281,10 +315,10 @@ def load_trailing_snap_share(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -
     # his last three games at his played-games average — overstating exactly the role
     # the availability model is trying to judge.
     #
-    # The upcoming week is also null here, and also filled with 0.0, which is harmless:
-    # `shift(1)` means a week's own value never enters its own trailing window, and the
-    # real value overwrites this one at the next ingest, before it is ever read.
-    weekly = weekly.with_columns(pl.col("offense_pct").fill_null(0.0))
+    # (Done in the SQL above: 0.0 for a completed game with no snap row, NULL for a game
+    # not played — upcoming, postponed or cancelled — which the rolling mean skips.)
+    # A player listed on two teams in one week (a trade) keeps one row.
+    weekly = weekly.unique(subset=["gsis_id", "season", "week"], keep="first", maintain_order=True)
     weekly = weekly.with_columns(
         pl.col("offense_pct")
         .shift(1)
@@ -708,15 +742,31 @@ def _calibrate_group(preds: pl.DataFrame) -> tuple[pl.DataFrame, str, dict]:
         bin_mae_platt = _bin_mae(cal_subset, "p_active_platt")
         bin_mae_raw = _bin_mae(cal_subset, "p_active_raw")
 
+        # The method applied to season S is chosen on calibrated rows from seasons
+        # strictly before S. It used to be chosen once, on every calibrated season
+        # pooled — including the ones being scored (AUDIT.md A9). The first calibrated
+        # season has no earlier calibrated rows to judge by and takes isotonic.
+        method_by_season: dict[int, str] = {}
+        for season in sorted(cal_subset["season"].unique().to_list()):
+            prior = cal_subset.filter(pl.col("season") < season)
+            if prior.height < _MIN_CALIBRATION_FIT_N:
+                method_by_season[season] = "isotonic"
+            else:
+                method_by_season[season] = (
+                    "isotonic" if _bin_mae(prior, "p_active_iso") <= _bin_mae(prior, "p_active_platt") else "platt"
+                )
+        # The method for a future season, i.e. what production should use next.
         chosen = "isotonic" if bin_mae_iso <= bin_mae_platt else "platt"
-        chosen_col = "p_active_iso" if chosen == "isotonic" else "p_active_platt"
 
-        combined = combined.with_columns(
+        method_col = pl.col("season").replace_strict(method_by_season, default="none", return_dtype=pl.Utf8)
+        combined = combined.with_columns(method_col.alias("_method")).with_columns(
             [
-                pl.when(pl.col("_was_calibrated")).then(pl.col(chosen_col)).otherwise(pl.col("p_active_raw")).alias("p_active"),
-                pl.when(pl.col("_was_calibrated")).then(pl.lit(chosen)).otherwise(pl.lit("none")).alias("calibration_method"),
+                pl.when(~pl.col("_was_calibrated")).then(pl.col("p_active_raw"))
+                .when(pl.col("_method") == "platt").then(pl.col("p_active_platt"))
+                .otherwise(pl.col("p_active_iso")).alias("p_active"),
+                pl.when(pl.col("_was_calibrated")).then(pl.col("_method")).otherwise(pl.lit("none")).alias("calibration_method"),
             ]
-        )
+        ).drop("_method")
         uncal_subset = combined.filter(~pl.col("_was_calibrated"))
         diagnostics = {
             "n_calibrated": cal_subset.height,
@@ -726,6 +776,7 @@ def _calibrate_group(preds: pl.DataFrame) -> tuple[pl.DataFrame, str, dict]:
             "bin_mae_iso": bin_mae_iso,
             "bin_mae_platt": bin_mae_platt,
             "bin_mae_raw": bin_mae_raw,
+            "method_by_season": {str(k): v for k, v in method_by_season.items()},
             # bin_mae_{iso,platt,raw} above are already computed on cal_subset, i.e.
             # already exclude the boundary season(s) that have no prior season to
             # calibrate from (always 'none'/raw, tracked here so a residual

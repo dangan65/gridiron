@@ -217,6 +217,13 @@ def _with_retry(fn: Callable[[], pl.DataFrame], max_attempts: int = 4, base_dela
     raise RuntimeError("unreachable")
 
 
+def current_nfl_season(today: datetime | None = None) -> int:
+    """The season in progress: a season runs September to February, so before March the
+    current season is last year's."""
+    today = today or datetime.now(UTC)
+    return today.year if today.month >= 3 else today.year - 1
+
+
 def _load_season_partitioned(
     table: str,
     seasons: Sequence[int],
@@ -224,16 +231,33 @@ def _load_season_partitioned(
     refresh: bool = False,
     legacy_pbp: bool = False,
 ) -> pl.DataFrame:
+    """Serve each season from the cache, pulling from the network when:
+
+    - the season is the **current one** (``current_nfl_season``), every time — its data
+      changes every week. It used to be pulled once and never again unless the user
+      remembered ``--refresh``, so ``make ingest`` reported success while serving last
+      week's injuries (AUDIT.md H6);
+    - ``refresh`` is set — and then from the **network**, not the Phase-0 flat snapshot,
+      which ``--refresh`` used to re-serve while claiming a re-pull (F2);
+    - the season has no cache yet (the snapshot is a valid source for a finished one).
+
+    If a re-pull of an already-cached season fails, the cached copy is served with an
+    error logged; the board's "data as of" block shows how old it is.
+    """
+    live = current_nfl_season()
     missing: list[int] = []
     for s in seasons:
         path = _season_path(table, s)
-        if refresh or not path.exists():
+        must_pull = refresh or s >= live
+        if path.exists() and not must_pull:
+            continue
+        if not must_pull:
             legacy_df = _try_legacy(table, s, legacy_pbp=legacy_pbp)
             if legacy_df is not None:
                 _assert_nonempty(legacy_df, table, s)
                 legacy_df.write_parquet(path)
-            else:
-                missing.append(s)
+                continue
+        missing.append(s)
 
     if missing:
         logger.info("nflverse.%s: pulling seasons %s from network", table, missing)
@@ -255,6 +279,12 @@ def _load_season_partitioned(
                     [pl.read_parquet(_season_path(table, s)) for s in seasons],
                     how="diagonal_relaxed",
                 )
+            if all(_season_path(table, s).exists() for s in missing):
+                logger.error(
+                    "nflverse.%s: re-pull of seasons %s failed (%s) — serving the cached copy, "
+                    "which may be stale", table, missing, exc,
+                )
+                return pl.concat([pl.read_parquet(_season_path(table, s)) for s in seasons], how="diagonal_relaxed")
             raise
         raw = _prepare_for_cache(table, raw)
         raw = raw.with_columns(_season_filter_key(table, raw).alias("_season_key"))
@@ -353,8 +383,26 @@ def load_participation(seasons: Sequence[int], refresh: bool = False) -> pl.Data
 
 def load_injuries(seasons: Sequence[int], refresh: bool = False) -> pl.DataFrame:
     """Raw cache keeps season/week as pulled (Float64) — D-0009 casting happens
-    explicitly at the warehouse view layer, not silently here."""
-    return _load_season_partitioned("injuries", seasons, _fetch_injuries, refresh=refresh)
+    explicitly at the warehouse view layer, not silently here.
+
+    ``date_modified`` is the only real "when was this designation knowable" timestamp.
+    It is fully populated 2016-2024 and absent for 2025-2026 upstream; every signal then
+    falls back to kickoff-4d, which makes the ``observed_at < kickoff`` guarantee
+    synthetic for those seasons. That is warned about here rather than discovered by an
+    audit (AUDIT.md A7/D3)."""
+    df = _load_season_partitioned("injuries", seasons, _fetch_injuries, refresh=refresh)
+    if df.height:
+        if "date_modified" not in df.columns:
+            logger.warning("nflverse.injuries: no date_modified column at all — observed_at falls back to kickoff-4d")
+        else:
+            by = df.group_by(pl.col("season").cast(pl.Int64)).agg(pl.col("date_modified").is_not_null().mean().alias("f"))
+            empty = sorted(int(r["season"]) for r in by.iter_rows(named=True) if r["f"] == 0)
+            if empty:
+                logger.warning(
+                    "nflverse.injuries: date_modified is null for every row of seasons %s — "
+                    "observed_at falls back to kickoff-4d there", empty,
+                )
+    return df
 
 
 def load_schedules(seasons: Sequence[int], refresh: bool = False) -> pl.DataFrame:

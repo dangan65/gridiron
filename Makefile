@@ -1,18 +1,21 @@
 # CLI-only. No server, no proxy, no ports, no root, no container runtime.
-.PHONY: setup check ingest signals features train calibrate lines ev report weekly backtest test clean-cache prune-cache prune-cache-yes
+.PHONY: setup check ingest ingest-history signals features train calibrate build report weekly test prune-cache prune-cache-yes
 
-SEASONS ?= 2016,2017,2018,2019,2020,2021,2022,2023,2024,2025
-SEASON  ?= 2026
-WEEK    ?= 3
+SEASONS ?= 2016,2017,2018,2019,2020,2021,2022,2023,2024,2025,2026
+# No SEASON/WEEK defaults: `report` and `weekly` build the next unplayed week of the
+# current season unless told otherwise. A hard-coded WEEK ?= 3 used to produce a
+# stale board under today's date (AUDIT.md H6). Pass SEASON=/WEEK= to override.
+SEASON_ARG = $(if $(SEASON),--season $(SEASON),)
+WEEK_ARG   = $(if $(WEEK),--week $(WEEK),)
 
 setup:
-	uv sync
+	uv sync --locked
 	@echo ""
-	@echo "Ready. Next:  make ingest SEASON=2025"
+	@echo "Ready. Next:  make build   (cold clone: ingest-history -> signals -> features -> train -> calibrate)"
 
 check:
 	@command -v uv >/dev/null || { echo "MISSING: uv -> https://docs.astral.sh/uv/"; exit 1; }
-	@uv run python -c "import nflreadpy, polars, duckdb, scipy, sklearn, statsmodels" \
+	@uv run python -c "import nflreadpy, polars, duckdb, scipy, sklearn" \
 	  && echo "  core deps      OK" || { echo "  core deps      FAIL -> run 'make setup'"; exit 1; }
 	@uv run python -c "import lightgbm" 2>/dev/null \
 	  && echo "  lightgbm       OK" \
@@ -24,14 +27,16 @@ check:
 	@test -d data || echo "  note: data/ will be created on first ingest"
 
 # --- pipeline ---------------------------------------------------------------
+# The current season is always re-pulled; add --refresh via the CLI to re-pull history.
 ingest:
-	uv run gridiron ingest --season $(SEASON)
+	uv run gridiron ingest --seasons $(SEASONS) --sources nflverse,news
 
 ingest-history:
 	uv run gridiron ingest --seasons $(SEASONS)
 
 # Phase 2 — the availability model. Trains walk-forward over full warehouse history;
 # --seasons only controls which seasons' rows get written to data/derived/signals/.
+# `features` reads these, so it must run first.
 signals:
 	uv run gridiron signals --seasons $(SEASONS)
 
@@ -39,40 +44,30 @@ features:
 	uv run gridiron features --seasons $(SEASONS)
 
 train:
-	uv run gridiron train --seasons $(SEASONS)
+	uv run gridiron train
 
 # The gate. If this fails, nothing downstream is trustworthy.
 calibrate:
-	uv run gridiron calibrate --seasons $(SEASONS) --report reports/calibration.html
+	uv run gridiron calibrate --report reports/calibration.html
 
-backtest:
-	uv run gridiron backtest --seasons $(SEASONS) --report reports/backtest.html
+# Everything, in order, from the cached raw data.
+build: ingest-history signals features train calibrate
 
 # --- weekly use -------------------------------------------------------------
-# Paste the week's posted lines into data/lines/inbox/ first, then:
-lines:
-	uv run gridiron lines parse --week-dir data/lines/inbox
-
-ev:
-	uv run gridiron ev --season $(SEASON) --report reports/ev_board.html
-
 report:
-	uv run gridiron report --season $(SEASON) --week $(WEEK) --out reports/week.html
-	@echo "open reports/week.html"
+	uv run gridiron report $(SEASON_ARG) $(WEEK_ARG)
 
+# Re-pull the current season + news, rebuild signals and features, build the board.
+# Run again after the Friday injury report publishes.
 weekly:
-	uv run gridiron weekly --season $(SEASON)
+	uv run gridiron weekly $(SEASON_ARG) $(WEEK_ARG)
 
 test:
 	uv run pytest -q
 
-clean-cache:
-	@echo "This removes the Parquet cache but NEVER the duckdb file or your line archive."
-	rm -rf data/raw/.tmp
-
-# Phase 1 migrated the raw cache to per-season files and deliberately left Phase 0's
-# copies in place, so a half-finished migration could not lose data. Once Phase 1 is
-# accepted those are ~167MB of dead weight. Dry-run by default.
+# Phase 1 migrated the raw cache to per-season files and left Phase 0's copies in
+# place. Removes a flat file only when every season in it has its own file. Dry-run by
+# default. Note: the flat files are the only local snapshot of the Phase-0 pull.
 prune-cache:
 	uv run python -m gridiron.prune_cache
 

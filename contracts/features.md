@@ -205,10 +205,15 @@ Consumed from the `signals` table per `contracts/signals.md`:
 |---|---|
 | `p_active` | calibrated probability the player is active |
 | `p_used_given_active` | probability of meaningful usage given active |
-| `report_status` | Out / Doubtful / Questionable / null, as-of the Friday report |
+| `report_status` | Out / Doubtful / Questionable / NoReport, as-of the latest report row before kickoff (null only on the 96 schedule-anomaly rows) |
 | `beneficiary_carries` / `_targets` / `_rz` | uplift from a teammate's absence |
 
 These multiply through every downstream price. They are not optional inputs.
+
+**Not model inputs (D-0054):** `wind`, `temp` and `wind_is_missing` stay in this table but
+the stage-two models do not train on them — weather is unknown before kickoff, and
+"missing" meant "dome" in training. For an upcoming game at a retractable-roof stadium,
+`roof` is the stadium's modal recorded state (it is recorded only once a game is played).
 
 ### Depth chart position — excluded from the model
 

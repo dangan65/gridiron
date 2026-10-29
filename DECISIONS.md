@@ -1498,3 +1498,198 @@ Feasibility, verified before asking:
 | Sleeper | yes, **no credential at all** | read API is public; `gsis_id` only 19.3% populated, so match on name+team — 439/469 = **93.6%** of our roster |
 | ESPN private | yes, with `espn_s2` + `SWID` | now permitted under this ruling |
 | Yahoo | yes, with OAuth | heavier setup; only if that is where the league lives |
+
+---
+
+## D-0052 — Beneficiary features leaked the outcome; rebuilt outcome-blind
+
+**Date:** 2026-10-15 · **Phase:** audit remediation · **Type:** blocker fix — supersedes the
+candidate-discovery method of D-0021/D-0026 and the separate forward path of D-0042/D-0043
+
+**Finding (AUDIT.md A1).** A historical beneficiary row existed only if the beneficiary's
+share **in the game being predicted** rose at least 3 points over his trailing baseline
+(`compute_beneficiary_events`). So `beneficiary_carries/targets/rz` encoded the outcome:
+among 33,607 player-weeks with zero touches, the features were nonzero 0.0% / 0.0% /
+0.02% of the time, against 3.8% / 6.1% / 5.4% for players who touched the ball. The pair
+magnitude was averaged over every season, future ones included. The gate scored those
+features; live weeks used a different trigger (the injury report) on the learned table,
+so serving fed the model a distribution it had only seen on outcome-confirmed rows.
+D-0027 caught the same pattern encoded as null/not-null; this one hid as zero/nonzero.
+
+**Ruling.** One code path for every week, played or not:
+
+- **Trigger:** the absent player is designated Out or Doubtful on that week's report and
+  has a genuine trailing role — what serving already used.
+- **Candidates:** every teammate rostered that week, whatever he went on to do.
+- **Magnitude:** the D-0021 control estimate for that pair, from weeks **strictly before**
+  the one predicted (an as-of join that excludes the week itself). `INA` is used only as
+  the label for past weeks.
+
+Pinned by `test_beneficiary_estimate_never_sees_the_week_it_predicts`,
+`test_beneficiary_feature_is_not_conditioned_on_the_beneficiary_playing`, and the
+production-code poisoned-week test in `tests/test_leakage_invariance.py`. Beneficiary
+rows fell from 9,108 (2016-25) to ~3,200 (2016-26): the old count included every
+outcome-confirmed row. `rosters_weekly` carries no INA before 2019, so no pair can be
+learned from 2016-18 and the features are zero there (AUDIT.md D6).
+
+**Consequence:** every Phase 5 number before 2026-10-15 was scored on leaked features
+and is superseded by the re-run recorded in D-0056.
+
+---
+
+## D-0053 — The composition gets its third term; one implementation; one calibrator pool
+
+**Date:** 2026-10-15 · **Phase:** audit remediation · **Type:** design ruling
+
+**Third term (AUDIT.md H4).** `P(X>t) = p_active·p_used·P(X>t|used)` gave probability 0
+to any outcome from an active player with fewer than 3 touches. That is 16.0% of TE weeks
+over 1.5 receptions and 15.3% of TE weeks over 19.5 receiving yards — the structural root
+of the D-0033/D-0036 low-threshold under-prediction. Now:
+
+```
+P(X > t) = p_active × [ p_used × P(X>t | used) + (1 − p_used) × P(X>t | active, not used) ]
+```
+
+The not-used term is the empirical per-position distribution among active, not-used weeks,
+fit per fold on training seasons only (full history for production, stored in the
+manifest). "Active" is Phase 2's label (offense snaps > 0) or any touch.
+
+**One implementation (H3).** The composition lived in three places (training, the gate,
+`Predictor`). It now lives in `models/compose.py` and all three call it.
+
+**One calibrator pool (H3).** Training fit production calibrators on 4-5 spot thresholds;
+the gate fit its own on a 17/7-point grid, so the gate validated calibrators production
+never served (`receiving_yards/RB`: gate isotonic, production identity). Both now use
+`calibrate.CALIBRATION_THRESHOLDS`, and the gate compares its full-pool calibrators with
+the manifest's (`production_calibrator_agreement`), replacing reliance on the
+"max |diff| = 0.0" wiring check, which compared the code with itself.
+
+**Certainty clip (B7).** A calibrator may not move a probability outside
+`[min(raw, 0.01), max(raw, 0.99)]`: every isotonic map reached exactly 1.0.
+
+**Reader-facing mean (F5).** The board's "If he plays" is now `E[X | active]`; it was
+`E[X | 3+ touches]` under that label.
+
+---
+
+## D-0054 — D-0041 resolved: weather is not a model input
+
+**Date:** 2026-10-15 · **Type:** ruling on D-0041 (open since 2026-09-22) and AUDIT.md A8
+
+`wind`, `temp` and `wind_is_missing` are unknowable before kickoff (no forecast source, by
+design), and "missing" meant "dome" in training but "not played yet" at serving. Dropping
+only the flag (D-0041's first option) would leave the same skew in the raw `wind`/`temp`
+NaNs, which LightGBM routes by the training-time meaning. So all three are removed from
+the stage-two model inputs (`models/dataset.py`); they stay in the features table under
+the contract. `is_indoor`, from the schedule, carries the honest part. Measured effect of
+the skew before removal: receiving cond. mean |Δ| 0.39 yd mean, 1.34 yd p95.
+
+Related: an upcoming game at a retractable-roof stadium had `roof = NULL`, so
+`is_indoor = NULL` (19% of week-5 rows), a state training never saw. Such a game now takes
+the stadium's modal recorded roof.
+
+---
+
+## D-0055 — Audit remediation: what else changed, and D-0036 is now enforced in code
+
+**Date:** 2026-10-15 · **Type:** remediation record (AUDIT.md, 2026-10-14)
+
+- **D-0036 enforced:** `Predictor.predict_over` returns NaN for TE receptions below 2.5
+  (`distribution.UNPRICED`); the board renders it "excl.". Until today four documents
+  said this was enforced in code and no code did it (H2).
+- **Completed games only (H1):** `load_modeling_frame` joins to `schedules.result IS NOT
+  NULL`. A missing box score is a 0 only once the game is over; unplayed games had been
+  scored as zeros by the gate (≥505 week-4 rows on 2026-10-01) and fed into the
+  production calibrator pool on every mid-week retrain. The `if True:` in `train.py` that
+  sat under a comment claiming the filter is gone.
+- **Playoff weeks (A2):** the usage and snap-share trailing windows are REG-only;
+  playoff roster rows had entered as zero-usage weeks, deflating `p_used` by up to 18pp
+  in weeks 1-3 for prior-season playoff teams.
+- **Kickoffs are US/Eastern (A7):** they were labelled UTC, 4-5 hours early. A report row
+  stamped at or after kickoff is now dropped, not re-timed with its designation kept.
+- **Walk-forward calibration method (A9):** `P(active)`'s isotonic-vs-Platt choice for
+  season S uses seasons before S only.
+- **Live pipeline (H5/H6):** the current season is re-pulled on every ingest; `--refresh`
+  re-pulls from the network rather than the Phase-0 snapshot; `report`/`weekly` default
+  to the next unplayed week; the board shows per-team injury-report state and a
+  data-as-of block, and says when a week has been played.
+- **Track record (M1/E2/E4):** graded on `E[X | active]` per target, never on a frozen
+  actual; a new append-only forward log records the served model's pre-kickoff numbers.
+- **Credentials (E9):** httpx request logging pinned to WARNING; the CBS token travels in
+  the query string and had been logged at INFO.
+- **Tests:** the suite no longer writes to real `data/`, `models/` or `reports/` (a guard
+  fails the run if it does) and makes no network call unless `--run-network`. Leakage
+  and walk-forward tests now exercise production code, and were mutation-checked.
+- **Scope:** the `lines`/`ev`/`backtest` stubs and Makefile targets are removed (D-0048).
+
+---
+
+## D-0056 — Phase 5 re-run after the remediation
+
+**Date:** 2026-10-15 · **Type:** gate result — supersedes D-0038's figures
+
+Re-run 2026-10-15 on the remediated pipeline (D-0052 to D-0055): signals, features and
+models rebuilt from a fresh 2026 pull; models trained on completed games through 2026
+week 5. 10 walk-forward seasons (2017-2026), n = 78,552 scored, completed games only.
+
+**Verdict: qualified pass — and the first one on clean inputs.** Every earlier figure was
+scored on leaked beneficiary features and on unplayed games counted as zeros.
+
+| check | before (2026-10-01) | after |
+|---|---|---|
+| Served calibrators = gate's | not checked (pools differed; RB receiving served identity vs gate isotonic) | **agree, max \|diff\| 0.000** |
+| Two-sided p10-p90 coverage, calibrated (target 80%) | 74.1 / 75.5 / 77.5% | **73.6 [72.6, 74.5] / 76.0 [75.2, 76.7] / 78.4 [77.5, 79.2]%** |
+| TE receptions t=1.5, decile 4, calibrated gap | −11.3pp | **−6.4pp** |
+| WR receptions t=1.5, decile 4 | −3.7pp | −1.6pp |
+| TE receiving t=19.5, deciles 4-6 | −6.0 to −7.0pp | −5.9 to −7.3pp (unchanged) |
+| QB rushing t=19.5, decile 5 | +5.1pp | **+10.4pp (worse; n=340)** |
+| Degenerate-calibrator audit | clean | clean |
+
+**Point accuracy fell, and that is the headline.** Pooled MAE improvement over the naive
+baseline: rushing **+4.0% → −0.1%** (the model now loses to the baseline in 6 of 10
+seasons), receiving **+7.9% → +2.4%**, receptions **+7.6% → +2.4%**. The likeliest
+explanation is that most of the old margin came from the leaked beneficiary features
+(D-0052), which told the model which players went on to get work. It is not isolated:
+the same rebuild also removed weather (D-0054), added the not-used term, and changed
+the early-stopping split. Per the backtest protocol, a model that ties the baseline is
+reported as tying it.
+
+**Standing rulings after the re-run:**
+
+- D-0036 stays: TE receptions below 2.5 is still −6pp at decile 4 and is not served.
+- Rushing yards: the probabilities pass the calibration gate, but the point projection
+  is no better than a trailing-3 average. The board should say so.
+- QB rushing at 19.5 is a named weak slice (decile 5 over-predicts by ~10pp).
+- Calibration still widens the coverage gap on every target (raw rushing 78.2% →
+  calibrated 73.6%): it corrects threshold bias, not interval width.
+
+## D-0057 — Scheduled board on GitHub Actions; "If plays" column dropped from the board
+
+**Date:** 2026-10-29 · **Type:** user ruling — departs from the hosted-services rule
+
+**Scheduling.** The user chose GitHub Actions (private repo) over a local cron/launchd job
+to run `gridiron weekly` daily (`.github/workflows/weekly.yml`). This is a hosted service
+on a quota'd free tier (2,000 Actions minutes/month on a private repo), which the hard
+rules otherwise exclude. Nothing is billed while runs stay inside the quota; a daily run
+is far under it. Recorded so the departure is a decision, not drift.
+
+What the workflow does and does not do:
+
+- **Never retrains.** It serves the validated models committed on the `board-state`
+  branch. Retraining and the gate stay local (`make build`), so the served calibrators
+  are still the ones `make calibrate` checked.
+- **State lives on `board-state`, not `main`:** `models/`, `forward_log.parquet`,
+  `oos_predictions.parquet`, the news and rankings archives, and the latest
+  `reports/week.html`. `main`'s `.gitignore` is unchanged. The forward log stays
+  append-only across runs because each run starts from the branch's copy.
+- **Raw nflverse data rides in `actions/cache`** — it is re-pullable, so losing the cache
+  costs a slower run, not data.
+- **Credentials** are repository secrets, exposed only to the build step as
+  `GRIDIRON_ESPN_*` environment variables (`fantasy/credentials.py`). The user adds
+  them; they are never committed. Missing secrets make the league unavailable on the
+  board, not a failed run.
+
+**Board.** The "If plays" (E[X | active]) column is removed from the lineup, bench,
+Projections and Probabilities tables at the user's request. `pts_if_plays` is still
+computed — `Exp pts` is built from it — and the per-player track record still grades the
+"If he plays" prediction, since that is the number being forward-tested.

@@ -26,7 +26,6 @@ has no notion of a zero-inflation stage — it is deliberately naive, scored aga
 
 from __future__ import annotations
 
-import duckdb
 import polars as pl
 
 _OPP_ADJUSTMENT_SWING = 0.15  # +/-15% at rank 1 vs rank 32, 0% at league-average (16.5)
@@ -42,10 +41,6 @@ LEFT JOIN player_stats ps
     AND ps.season_type = 'REG'
 WHERE f.season BETWEEN {lo} AND {hi}
 """
-
-
-def load_raw_targets(con: duckdb.DuckDBPyConnection, lo: int, hi: int) -> pl.DataFrame:
-    return con.sql(_SQL.format(lo=lo, hi=hi)).pl().sort(["player_id", "season", "week"])
 
 
 def add_baseline_predictions(df: pl.DataFrame, target: str) -> pl.DataFrame:

@@ -179,3 +179,17 @@ def test_select_and_fit_rejects_a_degenerate_platt_in_favour_of_identity():
         f"selected a degenerate calibrator: {c} -> {chosen}, diagnostics {diag}"
     )
     assert c["method"] == "identity", f"expected identity fallback, got {c['method']}"
+
+
+def test_calibrator_cannot_manufacture_certainty() -> None:
+    """AUDIT.md B7: every fitted isotonic map reached exactly 1.0, serving P(under)=0. The
+    output is held inside [min(raw, eps), max(raw, 1-eps)]; a raw 0 stays 0."""
+    from gridiron.models import calibrate as calib
+
+    cal = {"method": "isotonic", "x": [0.0, 0.5, 0.7, 1.0], "y": [0.0, 0.6, 1.0, 1.0]}
+    p = np.array([0.0, 0.004, 0.5, 0.75, 0.995, 1.0])
+    out = calib.apply_calibrator(cal, p)
+    assert out[0] == 0.0
+    assert out[3] <= 1 - calib.CERTAINTY_EPS + 1e-12
+    assert out[4] == pytest.approx(0.995) and out[5] == pytest.approx(1.0)  # raw already that certain
+    assert np.all(np.diff(calib.apply_calibrator(cal, np.linspace(0, 1, 500))) >= -1e-12)

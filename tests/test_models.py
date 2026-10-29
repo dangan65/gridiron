@@ -371,8 +371,34 @@ def test_predictor_predict_over_stays_monotone_in_t_with_a_real_calibrator(tmp_p
             ("receptions", np.linspace(-1, 12, 60)),
         ]:
             p_over = np.array([predictor.predict_over(df, target, float(t))[0] for t in t_grid])
+            p_over = p_over[~np.isnan(p_over)]  # D-0036's unpriced slice is blank, not a number
             assert np.all(np.diff(p_over) <= 1e-9), f"monotonicity broken: target={target} position={position}"
             assert np.all((p_over >= -1e-9) & (p_over <= 1.0 + 1e-9))
+
+
+def test_te_receptions_below_2_5_is_never_served(tmp_path, monkeypatch) -> None:
+    """D-0036 said 'excluded in code, not by documentation'; until 2026-10-15 no code did
+    it and the board printed P(>1.5) for TEs (AUDIT.md H2). Pin it."""
+    monkeypatch.setattr(dist, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(dist, "MANIFEST_PATH", tmp_path / "manifest.json")
+    feature_names = list(ds.NUMERIC_FEATURES) + [f"is_{c}" for c in ds.BOOLEAN_FEATURES] + [
+        f"pos_{p}" for p in ds.POSITIONS
+    ]
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(300, len(feature_names)))
+    y = np.clip(rng.normal(30, 15, size=300), 0, None)
+    yards = {t: qm.fit_quantile_models(X, y, feature_names) for t in ("rushing_yards", "receiving_yards")}
+    dist.save_artifacts(yards, rc.fit_nb_model(X, rng.poisson(3.0, 300), feature_names), feature_names, {}, {})
+    predictor = dist.Predictor.load()
+    df = pl.DataFrame(
+        {f: [0.0, 0.0] for f in ds.NUMERIC_FEATURES}
+        | {c: [False, False] for c in ds.BOOLEAN_FEATURES}
+        | {"position": ["TE", "WR"], "p_active": [0.9, 0.9], "p_used_given_active": [0.7, 0.7]}
+    )
+    low = predictor.predict_over(df, "receptions", 1.5)
+    assert np.isnan(low[0]) and not np.isnan(low[1])
+    assert not np.isnan(predictor.predict_over(df, "receptions", 2.5)).any()
+    assert not np.isnan(predictor.predict_over(df, "receiving_yards", 1.5)).any()
 
 
 # --- A0: the conditional projection (spec 2026-09-24) ---------------------------------
@@ -380,7 +406,6 @@ def test_predictor_predict_over_stays_monotone_in_t_with_a_real_calibrator(tmp_p
 
 def _live_week_frame():
     """A real feature frame for the most recent week in the warehouse."""
-    import duckdb
     from gridiron.ingest import warehouse as wh
 
     con = wh.open_warehouse()
@@ -399,10 +424,9 @@ def _live_week_frame():
 
 
 def test_conditional_mean_equals_unconditional_divided_by_availability():
-    """`predict_conditional_mean` answers 'what if he plays?'; `predict_mean` answers
-    'what do we expect, averaging over him possibly sitting'. The first is the second
-    divided by P(active and used) — that identity is the whole definition, so it is
-    pinned rather than assumed."""
+    """`predict_active_mean` answers 'what if he plays?'; `predict_mean` answers 'what do
+    we expect, averaging over him possibly sitting'. With the not-used term (D-0053) the
+    first is the second divided by P(active) — pinned rather than assumed."""
     df = _live_week_frame()
     if df is None or df.height == 0:
         pytest.skip("no feature rows in the warehouse")
@@ -411,14 +435,13 @@ def test_conditional_mean_equals_unconditional_divided_by_availability():
     except FileNotFoundError:
         pytest.skip("no trained artifacts on disk")
 
-    encoded = stage1.compute_active_used_prob(ds.encode_features(df)[0])
-    pau = encoded["p_active_used"].to_numpy()
-    keep = ~np.isnan(pau) & (pau > 0.05)
+    pa = df["p_active"].to_numpy().astype(float)
+    keep = ~np.isnan(pa) & (pa > 0.05)
 
     for target in ("receiving_yards", "rushing_yards", "receptions"):
         uncond = p.predict_mean(df, target)[keep]
-        cond = p.predict_conditional_mean(df, target)[keep]
-        np.testing.assert_allclose(cond, uncond / pau[keep], rtol=1e-9)
+        cond = p.predict_active_mean(df, target)[keep]
+        np.testing.assert_allclose(cond, uncond / pa[keep], rtol=1e-9)
 
 
 def test_conditional_mean_is_never_below_the_unconditional_one():
@@ -434,7 +457,7 @@ def test_conditional_mean_is_never_below_the_unconditional_one():
         pytest.skip("no trained artifacts on disk")
     for target in ("receiving_yards", "rushing_yards", "receptions"):
         uncond = p.predict_mean(df, target)
-        cond = p.predict_conditional_mean(df, target)
+        cond = p.predict_active_mean(df, target)
         m = ~(np.isnan(uncond) | np.isnan(cond))
         assert (cond[m] >= uncond[m] - 1e-9).all(), f"{target}: conditional fell below unconditional"
 
@@ -454,3 +477,54 @@ def test_threshold_probabilities_are_unaffected_by_the_conditional_projection():
     _ = p.predict_conditional_mean(df, "receiving_yards")
     for t, vals in before.items():
         np.testing.assert_allclose(p.predict_over(df, "receiving_yards", t), vals, rtol=1e-12)
+
+
+# --- AUDIT.md H1 / H4: completed games only; the not-used term --------------------------
+
+
+def test_modeling_frame_never_contains_an_unplayed_game(con) -> None:
+    """H1: a missing player_stats row is coalesced to 0, which is only a real outcome once
+    the game is over. The gate and the production calibrator pool both read this frame."""
+    lo, hi = ds.full_history_range(con)
+    df = ds.load_modeling_frame(con, lo, hi)
+    con.register("_mf", df.select(["season", "week", "team"]).unique().to_arrow())
+    n_unplayed = con.execute(
+        """
+        SELECT COUNT(*) FROM _mf m JOIN (
+            SELECT season, week, home_team AS team FROM schedules WHERE game_type='REG' AND result IS NULL
+            UNION SELECT season, week, away_team FROM schedules WHERE game_type='REG' AND result IS NULL
+        ) u USING (season, week, team)
+        """
+    ).fetchone()[0]
+    con.unregister("_mf")
+    assert n_unplayed == 0
+
+
+def test_notused_table_and_survival_are_exact_and_monotone() -> None:
+    from gridiron.models import compose
+
+    rows = [{"position": "TE", "label_active": True, "label_used": False,
+             "rushing_yards": 0.0, "receiving_yards": float(v), "receptions": float(v > 0) + float(v > 12)}
+            for v in [0] * 150 + [8] * 30 + [25] * 20]
+    rows += [{"position": "TE", "label_active": True, "label_used": True,
+              "rushing_yards": 0.0, "receiving_yards": 99.0, "receptions": 9.0}] * 50  # excluded: used
+    table = compose.fit_notused_table(pl.DataFrame(rows))
+    pos = np.array(["TE", "TE", "WR"])
+    s = compose.notused_survival(table, "receiving_yards", pos, 19.5)
+    assert s[0] == pytest.approx(20 / 200) and s[1] == pytest.approx(20 / 200)
+    assert compose.notused_survival(table, "receiving_yards", pos[:1], 7.5)[0] == pytest.approx(50 / 200)
+    # WR had no rows of its own, so it falls back to the pooled table (all TE here)
+    assert s[2] == pytest.approx(20 / 200)
+    grid = [compose.notused_survival(table, "receiving_yards", pos[:1], t)[0] for t in np.linspace(-1, 40, 50)]
+    assert np.all(np.diff(grid) <= 1e-12)
+    assert compose.notused_mean(table, "receiving_yards", pos[:1])[0] == pytest.approx((30 * 8 + 20 * 25) / 200)
+
+
+def test_composition_includes_the_not_used_mass() -> None:
+    """H4: under the old composition an active player with < 3 touches could never go over."""
+    from gridiron.models import compose
+
+    p = compose.compose_over(np.array([0.9]), np.array([0.5]), np.array([0.8]), np.array([0.2]))
+    assert p[0] == pytest.approx(0.9 * (0.5 * 0.8 + 0.5 * 0.2))
+    old = 0.9 * 0.5 * 0.8
+    assert p[0] > old

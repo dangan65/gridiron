@@ -3,22 +3,12 @@ data/
 *.duckdb
 *.duckdb.wal
 
-# Process bookkeeping from `make dev`
-.api.pid
-.web.pid
-.proxy.pid
-.run/
-
 # Python
 .venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
-
-# Node
-web/node_modules/
-web/dist/
 
 # Models + reports are reproducible artifacts
 models/*.txt
@@ -32,5 +22,8 @@ models/*.json
 # Account credentials — the user's own fantasy logins (D-0051). Never committed.
 # ESPN session cookies grant access to the user's whole ESPN account, so this is a
 # hard exclusion, not a tidiness preference.
-.secrets/
+# The directory's contents are ignored; its README (setup instructions, no values) is
+# tracked so a fresh clone gets the instructions the error messages point to.
+.secrets/*
+!.secrets/README.md
 *.secret

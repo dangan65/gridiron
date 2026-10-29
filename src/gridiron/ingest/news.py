@@ -18,6 +18,8 @@ to do elsewhere).
 
 from __future__ import annotations
 
+import hashlib
+
 import logging
 import re
 import time
@@ -71,7 +73,10 @@ DEFAULT_FEEDS: dict[str, str] = {
 _SUSPICIOUS_PATTERNS = [
     re.compile(p, re.IGNORECASE)
     for p in [
-        r"\bignore (all|any|the) (previous|prior|above) instructions?\b",
+        r"\bignore\b.{0,20}\b(previous|prior|above|earlier)\b.{0,20}\b(instructions?|directions?|prompts?|rules)\b",
+        r"\bdisregard\b.{0,20}\b(previous|prior|above|earlier|all|any|the)\b.{0,20}\b(instructions?|directions?|prompts?|rules)\b",
+        r"\[/?INST\]|<</?SYS>>|<\|im_(start|end)\|>",
+        r"^\s*#{2,}\s*(instruction|system)\b",
         r"\byou are now\b",
         r"\bsystem prompt\b",
         r"\bact as (a|an)\b.{0,40}\b(ai|assistant|model|bot)\b",
@@ -91,16 +96,33 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def suspicious_pattern(title: str | None, summary: str | None) -> str | None:
+    """The first instruction-shaped pattern in the text, or None. Pure — no logging —
+    so downstream readers (the board, ``news_resolve``) can re-check archived rows,
+    including rows archived before a pattern was added (AUDIT.md F3)."""
+    text = f"{title or ''}\n{summary or ''}"
+    return next((p.pattern for p in _SUSPICIOUS_PATTERNS if p.search(text)), None)
+
+
+def is_suspicious(title: str | None, summary: str | None) -> bool:
+    return suspicious_pattern(title, summary) is not None
+
+
 def _scan_suspicious(source: str, url: str, title: str, summary: str) -> bool:
     text = f"{title}\n{summary}"
-    hit = next((p.pattern for p in _SUSPICIOUS_PATTERNS if p.search(text)), None)
+    hit = suspicious_pattern(title, summary)
     if hit is None:
         return False
     SUSPICIOUS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    # The payload itself is NOT written: this log is meant to be read and reported,
+    # including by agents, and copying the instruction-shaped text into it made it a
+    # store of exactly that text (AUDIT.md F8). The full row stays in the parquet
+    # archive, flagged; the log carries enough to find it.
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     with SUSPICIOUS_LOG.open("a", encoding="utf-8") as fh:
         fh.write(
             f"{_now().isoformat()}\tsource={source}\turl={url}\tpattern={hit!r}\t"
-            f"text={text[:500]!r}\n"
+            f"sha256={digest}\tlength={len(text)}\n"
         )
     logger.warning(
         "suspicious content flagged from %s (%s) — logged, ignored, not interpreted.",
@@ -170,8 +192,8 @@ def fetch_source(source: str, url: str) -> pl.DataFrame:
         summary = entry.get("summary", "") or ""
         link = entry.get("link", "") or ""
         published = _parse_published(entry)
-        if _scan_suspicious(source, link, title, summary):
-            suspicious += 1
+        flagged = _scan_suspicious(source, link, title, summary)
+        suspicious += flagged
         rows.append(
             {
                 "source": source,
@@ -180,6 +202,8 @@ def fetch_source(source: str, url: str) -> pl.DataFrame:
                 "summary": summary,
                 "published_at": published,
                 "fetched_at": fetched_at,
+                # Kept inert, never interpreted (D-0015); readers filter on it (F3).
+                "suspicious": flagged,
             }
         )
     df = pl.DataFrame(rows)
@@ -196,8 +220,17 @@ def ingest_news(feeds: dict[str, str] | None = None) -> dict:
     summary: dict[str, dict] = {}
     total_new = 0
 
+    failed: dict[str, str] = {}
     for source, url in feeds.items():
-        df = fetch_source(source, url)
+        # One dead feed is that source being unavailable, not a reason to skip the rest
+        # (AUDIT.md E16). Every failure is still reported, and all failing raises.
+        try:
+            df = fetch_source(source, url)
+        except NewsIngestError as exc:
+            logger.error("news.%s: unavailable this run — %s", source, exc)
+            failed[source] = str(exc)
+            summary[source] = {"error": str(exc)}
+            continue
         path = _archive_path(source)
         if path.exists():
             existing = pl.read_parquet(path)
@@ -212,4 +245,6 @@ def ingest_news(feeds: dict[str, str] | None = None) -> dict:
         total_new += new_rows.height
         logger.info("news.%s: %d new / %d total archived", source, new_rows.height, combined.height)
 
-    return {"sources": summary, "total_new": total_new}
+    if failed and len(failed) == len(feeds):
+        raise NewsIngestError(f"every news feed failed: {failed}")
+    return {"sources": summary, "total_new": total_new, "failed": failed}

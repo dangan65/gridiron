@@ -189,7 +189,7 @@ def test_track_record_is_empty_when_no_oos_file_exists():
     from gridiron.report import player_panel as pp
 
     assert pp.load_oos(Path("/nonexistent/oos.parquet")).height == 0
-    assert "No out-of-sample weeks yet" in pp.render_track_record(pl.DataFrame())
+    assert "No graded weeks yet" in pp.render_track_record(pl.DataFrame())
 
 
 def test_generated_summary_only_states_displayed_numbers():
@@ -211,7 +211,7 @@ def test_generated_summary_only_states_displayed_numbers():
     assert "Expected to play and to be used" in out
     assert "trending up" in out
     assert "Questionable" in out
-    assert "No out-of-sample track record yet" in out
+    assert "No graded weeks yet" in out
 
 
 def test_summary_leads_with_availability_when_it_is_the_question():
@@ -228,7 +228,7 @@ def test_track_record_error_uses_actual_minus_projected():
 
     rec = pl.DataFrame({
         "target": ["receiving_yards"], "week": [1],
-        "cond_pred": [50.0], "actual": [70.0],
+        "pred": [50.0], "actual": [70.0],
     })
     assert "+20.0" in pp.render_track_record(rec)
 
@@ -265,10 +265,11 @@ def test_track_record_excludes_unplayed_weeks():
         "week": [1, 2, 3],
         "player_id": ["00-1"] * 3,
         "target": ["receiving_yards"] * 3,
-        "cond_pred": [68.7, 80.5, 84.5],
-        "actual": [67.0, 142.0, 0.0],      # week 3 "0" is an unplayed game
+        "active_pred": [68.7, 80.5, 84.5],
     })
-    rec = pp.track_record(oos, "00-1", 2026, played_weeks={1, 2})
+    live = pl.DataFrame({"player_id": ["00-1"] * 3, "week": [1, 2, 3],
+                         "target": ["receiving_yards"] * 3, "actual": [67.0, 142.0, 0.0]})
+    rec = pp.track_record(oos, "00-1", 2026, played_weeks={1, 2}, live_actuals=live)
     assert rec["week"].to_list() == [1, 2]
     assert 3 not in rec["week"].to_list()
 
@@ -340,3 +341,33 @@ def test_track_record_drops_rows_with_no_live_actual():
         "target": ["receiving_yards"], "actual": [50.0],
     })
     assert pp.track_record(oos, "00-1", 2026, played_weeks={4}, live_actuals=live).height == 0
+
+
+def test_track_record_never_falls_back_to_the_frozen_actual():
+    """AUDIT.md E4: with an empty live-outcome frame the old code served the stored
+    COALESCE-0 `actual` — the d22a0e8 fabricated-miss bug, re-opened. No live outcome
+    means no record."""
+    from gridiron.report import player_panel as pp
+
+    oos = pl.DataFrame({"season": [2026], "week": [3], "player_id": ["00-1"],
+                        "target": ["receiving_yards"], "active_pred": [77.4], "actual": [0.0]})
+    assert pp.track_record(oos, "00-1", 2026, played_weeks={3}, live_actuals=pl.DataFrame()).height == 0
+    assert pp.track_record(oos, "00-1", 2026, played_weeks={3}, live_actuals=None).height == 0
+
+
+def test_summary_reports_misses_per_target_and_counts_weeks_not_rows():
+    """AUDIT.md E2: the summary averaged |error| across receiving yards, rushing yards and
+    receptions together and called 9 target-rows '9 weeks' (Jefferson: 'missed by 11.5'
+    when his receiving miss was 29.6 over 3 weeks)."""
+    from gridiron.report import player_panel as pp
+
+    rec = pl.DataFrame({
+        "target": ["receiving_yards"] * 3 + ["receptions"] * 3 + ["rushing_yards"] * 3,
+        "week": [1, 2, 3] * 3,
+        "pred": [80.0, 80.0, 80.0, 6.0, 6.0, 6.0, 1.0, 1.0, 1.0],
+        "actual": [50.0, 110.0, 50.0, 3.0, 9.0, 3.0, 0.0, 2.0, 1.0],
+    })
+    out = pp.generate_summary({"display_name": "J"}, rec)
+    assert "3 graded week(s)" in out
+    assert "Rec yds 30.0" in out and "Rec 3.0" in out
+    assert "11." not in out  # the blended number must not appear

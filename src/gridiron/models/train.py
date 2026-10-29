@@ -36,6 +36,7 @@ import polars as pl
 
 from gridiron.models import baseline as bl
 from gridiron.models import calibrate as calib
+from gridiron.models import compose
 from gridiron.models import dataset as ds
 from gridiron.models import early_shrink as es
 from gridiron.paths import OOS_PREDICTIONS_PATH
@@ -71,13 +72,13 @@ def _fit_target_walk_forward(
     if target == "receptions":
         model = rc.fit_nb_model(X_train, y_train, feature_names)
         cond_mean = model.mean(X_test)
-        surv_by_t = {t: model.survival(X_test, t) for t in _SPOT_THRESHOLDS[target]}
+        surv_by_t = {t: model.survival(X_test, t) for t in calib.CALIBRATION_THRESHOLDS[target]}
         diagnostics = {"alpha": model.alpha, **model.measured_vs_fitted_ratio(X_train)}
     else:
         models = qm.fit_quantile_models(X_train, y_train, feature_names)
         grid = qm.predict_quantile_grid(models, X_test)
         cond_mean = qm.yards_mean(grid)
-        surv_by_t = {t: qm.yards_survival(grid, t) for t in _SPOT_THRESHOLDS[target]}
+        surv_by_t = {t: qm.yards_survival(grid, t) for t in calib.CALIBRATION_THRESHOLDS[target]}
         diagnostics = {}
 
     return {"cond_mean": cond_mean, "surv_by_t": surv_by_t, "diagnostics": diagnostics}
@@ -135,6 +136,12 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
             logger.warning("season %s: only %d 'used' training rows, skipping", test_season, train_used.height)
             continue
 
+        # P(X > t | active, not used), fit on this fold's training seasons only.
+        notused_table = compose.fit_notused_table(train_df)
+        p_active = test_df["p_active"].to_numpy()
+        p_used = test_df["p_used_given_active"].to_numpy()
+        test_positions = test_df["position"].to_numpy()
+
         season_metrics = {}
         # This season's own new (raw_p, label) pairs, per (target, position_group) —
         # buffered separately and merged into `pool` only after the ENTIRE season has
@@ -149,28 +156,27 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
 
         for target in dist.ALL_TARGETS:
             result = _fit_target_walk_forward(train_used, test_df, target, feature_names)
-            p_active_used = test_df["p_active_used"].to_numpy()
-            pred_mean = p_active_used * result["cond_mean"]
+            notused_mean = compose.notused_mean(notused_table, target, test_positions)
+            pred_mean = compose.compose_mean(p_active, p_used, result["cond_mean"], notused_mean)
+            active_pred = p_used * result["cond_mean"] + (1.0 - p_used) * notused_mean
             actual = test_df[target].to_numpy()
             # Collected for every target, not just the shrinkage-eligible one: the
             # per-player track record on the weekly board needs genuinely
             # out-of-sample predictions, and grading the model on weeks it trained on
             # would be self-marking.
-            # Only games complete at this moment get a usable `actual`; the rest would
-            # be stored as a COALESCE'd 0 and become indistinguishable from a genuine
-            # zero once they finish. The report re-joins live outcomes anyway, but a
-            # persisted file should not contain fabricated ones.
-            if True:
-                oos_conditional.append(
-                    pl.DataFrame({
-                        "season": test_df["season"].to_numpy(),
-                        "week": test_df["week"].to_numpy(),
-                        "player_id": test_df["player_id"].to_numpy(),
-                        "target": [target] * test_df.height,
-                        "cond_pred": result["cond_mean"],
-                        "actual": actual.astype(float),
-                    })
-                )
+            # Unplayed games never reach this point: `load_modeling_frame` keeps
+            # completed games only, so every stored `actual` is a real outcome.
+            oos_conditional.append(
+                pl.DataFrame({
+                    "season": test_df["season"].to_numpy(),
+                    "week": test_df["week"].to_numpy(),
+                    "player_id": test_df["player_id"].to_numpy(),
+                    "target": [target] * test_df.height,
+                    "cond_pred": result["cond_mean"],
+                    "active_pred": active_pred,
+                    "actual": actual.astype(float),
+                })
+            )
             baseline_pred = test_df[f"{target}_baseline"].to_numpy()
 
             mae_model = float(np.mean(np.abs(actual - pred_mean)))
@@ -209,9 +215,18 @@ def run_walk_forward(con: duckdb.DuckDBPyConnection, full_df: pl.DataFrame, feat
                     calibrator = dict(calib.IDENTITY_CALIBRATOR)
                 season_calibrators[group] = calibrator
 
+            # Every threshold of the shared grid feeds the pool (the same grid the gate
+            # uses, so production and gate calibrators are fit the same way — H3); only
+            # the spot thresholds are kept for the diagnostics reliability table.
             for t, surv in result["surv_by_t"].items():
-                p_over_raw = p_active_used * surv
+                p_over_raw = compose.compose_over(
+                    p_active, p_used, surv, compose.notused_survival(notused_table, target, test_positions, t)
+                )
                 label_over = (actual > t).astype(int)
+                if t not in _SPOT_THRESHOLDS[target]:
+                    for row_p_raw, row_label, row_pg in zip(p_over_raw, label_over, pos_groups, strict=True):
+                        season_new_pool_entries[target][row_pg].append((row_p_raw, row_label))
+                    continue
 
                 p_over_calibrated = np.empty_like(p_over_raw)
                 for group in calib.calibration_groups_for(target):
@@ -347,10 +362,54 @@ def fit_production_calibrators(pool: dict[str, dict[str, list[tuple[float, int]]
     return calibrators, diagnostics
 
 
-def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
+def _latest_completed_week(df: pl.DataFrame) -> list[int]:
+    s, w = df.select(pl.col("season").max()).item(), None
+    w = df.filter(pl.col("season") == s)["week"].max()
+    return [int(s), int(w)]
+
+
+def _provenance() -> dict:
+    """What produced these artifacts, so ``models/`` can be tied back to its inputs
+    (AUDIT.md D8/D19): commit, time, library versions, and a hash of every derived
+    parquet the models were fit from."""
+    import datetime as _dt
+    import hashlib
+    import importlib.metadata as md
+    import subprocess
+
+    from gridiron.paths import FEATURES_DIR, PROJECT_ROOT, SIGNALS_DIR
+
+    def _git(*args: str) -> str | None:
+        try:
+            return subprocess.run(
+                ["git", *args], cwd=PROJECT_ROOT, capture_output=True, text=True, check=True, timeout=10
+            ).stdout.strip()
+        except Exception:  # noqa: BLE001 — provenance is best-effort, never fatal
+            return None
+
+    data_hashes = {}
+    for d in (FEATURES_DIR, SIGNALS_DIR):
+        for f in sorted(d.glob("*.parquet")):
+            data_hashes[f"{d.name}/{f.name}"] = hashlib.blake2b(f.read_bytes(), digest_size=12).hexdigest()
+    versions = {}
+    for pkg in ("lightgbm", "polars", "duckdb", "numpy", "scipy", "scikit-learn", "nflreadpy"):
+        try:
+            versions[pkg] = md.version(pkg)
+        except md.PackageNotFoundError:
+            versions[pkg] = None
+    return {
+        "created_at": _dt.datetime.now(_dt.UTC).isoformat(timespec="seconds"),
+        "git_commit": _git("rev-parse", "HEAD"),
+        "git_dirty": bool(_git("status", "--porcelain", "--", "src")),
+        "library_versions": versions,
+        "data_hashes": data_hashes,
+    }
+
+
+def run_training(con: duckdb.DuckDBPyConnection) -> dict:
     lo, hi = ds.full_history_range(con)
 
-    full_df = ds.load_modeling_frame(con, lo, hi).sort(["player_id", "season", "week"])
+    full_df = ds.load_modeling_frame(con, lo, hi).sort(["season", "week", "player_id"])  # chronological: B14
     full_df, feature_names = ds.encode_features(full_df)
 
     measured_dispersion = rc.measured_dispersion(
@@ -401,10 +460,14 @@ def run_training(con: duckdb.DuckDBPyConnection, seasons: list[int]) -> dict:
         feature_names,
         production_calibrators,
         extra_manifest={
+            # Completed games only (dataset.load_modeling_frame), every season in the
+            # warehouse — including the current season's finished weeks.
             "trained_seasons": [lo, hi],
-            "requested_seasons": seasons,
+            "trained_through": _latest_completed_week(full_df),
             "usage_threshold": ds.USAGE_THRESHOLD,
             "early_shrink": early_shrink_params,
+            "notused": compose.fit_notused_table(full_df),
+            "provenance": _provenance(),
         },
     )
 

@@ -42,11 +42,11 @@ _SQL = """
 WITH kickoffs AS (
     SELECT season, week, home_team AS team,
            CAST(gameday AS DATE) + COALESCE(TRY_CAST(gametime AS TIME), TIME '13:00:00') AS kickoff
-    FROM schedules WHERE season BETWEEN {lo} AND {hi}
+    FROM schedules WHERE game_type = 'REG' AND season BETWEEN {lo} AND {hi}
     UNION ALL
     SELECT season, week, away_team AS team,
            CAST(gameday AS DATE) + COALESCE(TRY_CAST(gametime AS TIME), TIME '13:00:00') AS kickoff
-    FROM schedules WHERE season BETWEEN {lo} AND {hi}
+    FROM schedules WHERE game_type = 'REG' AND season BETWEEN {lo} AND {hi}
 ),
 population AS (
     SELECT DISTINCT season, week, team, gsis_id AS player_id
@@ -55,21 +55,24 @@ population AS (
       AND season BETWEEN {lo} AND {hi}
 ),
 pop_k AS (
-    SELECT p.season, p.week, p.team, p.player_id, (k.kickoff AT TIME ZONE 'UTC') AS kickoff_utc
+    SELECT p.season, p.week, p.team, p.player_id, (k.kickoff AT TIME ZONE 'America/New_York') AS kickoff_utc
     FROM population p
     JOIN kickoffs k ON k.season = p.season AND k.week = p.week AND k.team = p.team
 ),
 avail AS (
     SELECT season, week, player_id, p_active, report_status, observed_at
-    FROM signals WHERE signal_type = 'availability'
+    FROM signals WHERE signal_type = 'availability' AND backtestable
 ),
 usage AS (
     SELECT season, week, player_id, p_used, observed_at
-    FROM signals WHERE signal_type = 'usage_given_active'
+    FROM signals WHERE signal_type = 'usage_given_active' AND backtestable
 ),
+-- `AND backtestable` on every signal read: a live-only signal (role_change, or any
+-- future one) can never enter a trained feature, enforced here rather than by which
+-- signal types happen to be listed (AUDIT.md A11, D-0006).
 ben AS (
     SELECT season, week, beneficiary_player_id AS player_id, work_type, expected_uplift, observed_at
-    FROM signals WHERE signal_type = 'beneficiary'
+    FROM signals WHERE signal_type = 'beneficiary' AND backtestable
 ),
 ben_filtered AS (
     SELECT b.season, b.week, b.player_id, b.work_type, SUM(b.expected_uplift) AS uplift

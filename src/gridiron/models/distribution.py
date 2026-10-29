@@ -2,7 +2,10 @@
 (consumed) and stage two (fit in this package), plus artifact save/load so inference
 is callable from the CLI without retraining.
 
-    P(X > t)  =  P(active and used)  x  P(X > t | used)
+    P(X > t)  =  p_active x [ p_used x P(X > t | used) + (1 - p_used) x P(X > t | active, not used) ]
+
+(composed in ``models/compose.py``, the one implementation shared with training and the
+gate). Slices ruled unpriceable (``UNPRICED``) return NaN rather than a number.
 
 ``Predictor`` is the single object the CLI and any future Phase 6/7 caller needs: load
 once from ``models/``, then ``predict_over(df, target, threshold)`` for a batch of
@@ -20,6 +23,7 @@ import numpy as np
 import polars as pl
 
 from gridiron.models import calibrate as calib
+from gridiron.models import compose
 from gridiron.models import early_shrink as es
 from gridiron.models import dataset as ds
 from gridiron.models import explain as explain_mod
@@ -32,6 +36,22 @@ YARDS_TARGETS = ("rushing_yards", "receiving_yards")
 ALL_TARGETS = ("rushing_yards", "receiving_yards", "receptions")
 
 MANIFEST_PATH = MODELS_DIR / "manifest.json"
+
+#: ``(target, position, below)``: ``P(target > t)`` is not served for ``position`` when
+#: ``t < below``. D-0036: TE receptions below 2.5 stayed 12-14pp under-predicted after
+#: calibration and was ruled excluded "in code, not by documentation" — but until
+#: 2026-10-15 no code did it and the board printed it (AUDIT.md H2). Stays until a
+#: re-run gate shows the slice calibrated and a decision lifts it.
+UNPRICED: tuple[tuple[str, str, float], ...] = (("receptions", "TE", 2.5),)
+
+
+def unpriced_mask(target: str, positions: np.ndarray, threshold: float) -> np.ndarray:
+    positions = np.asarray(positions)
+    mask = np.zeros(positions.shape, dtype=bool)
+    for tgt, pos, below in UNPRICED:
+        if tgt == target and threshold < below:
+            mask |= positions == pos
+    return mask
 
 
 def _quantile_booster_path(target: str, q: float) -> Path:
@@ -68,6 +88,10 @@ def save_artifacts(
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, default=str))
 
 
+class ArtifactMismatchError(RuntimeError):
+    """The trained artifacts expect features the current code no longer builds."""
+
+
 @dataclass
 class Predictor:
     yards_boosters: dict[str, dict[float, "lgb.Booster"]]
@@ -75,6 +99,7 @@ class Predictor:
     feature_names: list[str]
     calibrators: dict[str, dict[str, dict]]
     early_shrink: dict[str, dict]
+    notused: dict
     manifest: dict
 
     @classmethod
@@ -102,6 +127,9 @@ class Predictor:
         # E4 (see early_shrink.py). Absent on artifacts trained before it existed, in
         # which case every projection is served unshrunk — identity, not an error.
         early_shrink = manifest.get("early_shrink", {})
+        # P(X > t | active, not used) per position (compose.py). Absent on artifacts
+        # trained before D-0053, in which case the term is 0 — the old composition.
+        notused = manifest.get("notused", {})
 
         return cls(
             yards_boosters=yards_boosters,
@@ -109,11 +137,19 @@ class Predictor:
             feature_names=feature_names,
             calibrators=calibrators,
             early_shrink=early_shrink,
+            notused=notused,
             manifest=manifest,
         )
 
     def _prep(self, df: pl.DataFrame) -> tuple[pl.DataFrame, np.ndarray]:
-        encoded, _ = ds.encode_features(df)
+        encoded, current = ds.encode_features(df)
+        missing = [f for f in self.feature_names if f not in encoded.columns]
+        if missing:
+            raise ArtifactMismatchError(
+                f"models/ was trained on a different feature set than this code builds "
+                f"(missing now: {missing[:5]}{'...' if len(missing) > 5 else ''}). "
+                f"Run `gridiron train` to retrain on the current features."
+            )
         encoded = stage1.compute_active_used_prob(encoded)
         X = encoded.select(self.feature_names).to_numpy().astype(float)
         return encoded, X
@@ -123,25 +159,29 @@ class Predictor:
         ``df`` (a ``features``-table-shaped Polars frame — must carry every stage-two
         feature column plus ``p_active``/``p_used_given_active``/``position``).
 
-        The raw composed probability (``P(active and used) x P(X > t | used)``) is run
-        through a position-group-specific, walk-forward-fit calibrator (see
-        ``calibrate.py`` — Phase 5 found the raw composed probability miscalibrated by
-        11-20pp for TE and QB). The calibrator is a monotone non-decreasing map, so
-        this stays monotone non-increasing in ``threshold`` by construction; pinned by
-        ``tests/test_calibrate.py`` and ``tests/test_models.py``."""
+        The raw composed probability (``compose.compose_over``) is run through a
+        position-group-specific, walk-forward-fit calibrator (see ``calibrate.py``).
+        The calibrator is a monotone non-decreasing map, so this stays monotone
+        non-increasing in ``threshold`` by construction; pinned by
+        ``tests/test_calibrate.py`` and ``tests/test_models.py``.
+
+        Rows in an ``UNPRICED`` slice come back as NaN — never a number."""
+        encoded, raw = self.raw_over(df, target, threshold)
+        out = self._apply_calibration(encoded, target, raw)
+        out[unpriced_mask(target, encoded["position"].to_numpy(), threshold)] = np.nan
+        return out
+
+    def raw_over(self, df: pl.DataFrame, target: str, threshold: float) -> tuple[pl.DataFrame, np.ndarray]:
+        """Uncalibrated composed ``P(X > t)`` and the encoded frame it came from."""
         if target not in ALL_TARGETS:
             raise ValueError(f"unknown target {target!r} — must be one of {ALL_TARGETS}")
         encoded, X = self._prep(df)
-        p_active_used = encoded["p_active_used"].to_numpy()
-
         if target == "receptions":
             surv = self.receptions_model.survival(X, threshold)
         else:
             grid = qm.predict_quantile_grid(self.yards_boosters[target], X)
             surv = qm.yards_survival(grid, threshold)
-
-        p_over_raw = p_active_used * surv
-        return self._apply_calibration(encoded, target, p_over_raw)
+        return encoded, compose.composed_over_for_frame(encoded, target, threshold, surv, self.notused)
 
     def _apply_calibration(self, encoded: pl.DataFrame, target: str, p_over_raw: np.ndarray) -> np.ndarray:
         target_calibrators = self.calibrators.get(target, {})
@@ -174,38 +214,36 @@ class Predictor:
         return es.apply(self.early_shrink.get(target), raw, weeks)
 
     def predict_mean(self, df: pl.DataFrame, target: str) -> np.ndarray:
-        """``E[X] = P(active and used) x E[X | used]`` — the unconditional expectation,
-        averaged over the worlds in which the player does not play.
-
-        This is the right quantity for MAE comparisons against the naive baseline, and
-        the wrong one to put in front of a reader asking "what will he do on Sunday?"
-        — see ``predict_conditional_mean``. Not a pricing output either; the contract
-        is ``P(X > t)``, not a point."""
+        """Unconditional ``E[X]``, averaged over the worlds in which the player does not
+        play. The right quantity for MAE against the naive baseline; the wrong one to
+        put in front of a reader asking what he will do on Sunday (see
+        ``predict_active_mean``). Not a pricing output; the contract is ``P(X > t)``."""
         encoded, X = self._prep(df)
-        p_active_used = encoded["p_active_used"].to_numpy()
         weeks = df["week"].to_numpy() if "week" in df.columns else None
-        return p_active_used * self._conditional_mean(X, target, weeks)
+        return compose.compose_mean(
+            encoded["p_active"].to_numpy(),
+            encoded["p_used_given_active"].to_numpy(),
+            self._conditional_mean(X, target, weeks),
+            compose.notused_mean(self.notused, target, encoded["position"].to_numpy()),
+        )
+
+    def predict_active_mean(self, df: pl.DataFrame, target: str) -> np.ndarray:
+        """``E[X | he suits up]`` = ``p_used x E[X | used] + (1 - p_used) x E[X | active,
+        not used]`` — the board's "If he plays" number.
+
+        Until 2026-10-15 the board showed ``E[X | used]`` (3+ touches) under that label,
+        which overstates a part-time player's suits-up number by up to ~27 yards in the
+        top 25 (AUDIT.md F5)."""
+        encoded, X = self._prep(df)
+        weeks = df["week"].to_numpy() if "week" in df.columns else None
+        p_used = encoded["p_used_given_active"].to_numpy()
+        return p_used * self._conditional_mean(X, target, weeks) + (1.0 - p_used) * compose.notused_mean(
+            self.notused, target, encoded["position"].to_numpy()
+        )
 
     def predict_conditional_mean(self, df: pl.DataFrame, target: str) -> np.ndarray:
-        """``E[X | he plays and is used]`` — what the player does *if he suits up*.
-
-        This is the number a reader actually wants from a projections board, and
-        displaying the unconditional one in its place is a measured defect, not a
-        matter of taste. Over 2022-2026 walk-forward, among players who went on to
-        play, the unconditional projection ran **+8.40 yards low on receiving and
-        +7.79 on rushing**; conditioning removes almost exactly that much (rushing
-        signed error +7.79 -> -0.09).
-
-        It is deliberately *not* more accurate — MAE is essentially unchanged, because
-        this corrects which question is answered rather than how well the model
-        answers it. Expect the "actual cleared 90% of projection" rate to **fall**
-        (receiving 64.6% -> 40.5%), because the bar rises. That is the projection
-        becoming more right, not the model getting worse.
-
-        ``P(X > t)`` stays unconditional and is untouched by this: "will he exceed 39.5
-        yards" genuinely includes the world where he is inactive, and that is the
-        property Phase 5 verified to within 6.2pp out-of-sample.
-        """
+        """``E[X | used]`` — conditional on 3+ touches, the stage-two population. Kept for
+        diagnostics; reader-facing surfaces use ``predict_active_mean``."""
         _, X = self._prep(df)
         weeks = df["week"].to_numpy() if "week" in df.columns else None
         return self._conditional_mean(X, target, weeks)

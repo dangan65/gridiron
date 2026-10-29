@@ -26,8 +26,11 @@ overfitting surface directly.
 ~35,000 "used" player-weeks pooled across 10 seasons, ~3,000-4,000 per walk-forward
 training season. Shallow, heavily regularized trees: ``num_leaves=15``,
 ``max_depth=4``, ``min_child_samples=80``, ``learning_rate=0.05``, L1/L2 both on,
-``n_estimators`` chosen by early stopping against a held-out validation split (the
-most recent training season), capped at 400.
+``n_estimators`` chosen by early stopping against the last 15% of the training rows,
+capped at 400. Callers pass rows in chronological order (``season, week``), so that
+slice is the most recent weeks — until 2026-10-15 the frames were sorted by
+``player_id`` first and the "validation" rows were the newest-ID (youngest) players
+(AUDIT.md B14).
 """
 
 from __future__ import annotations
@@ -54,7 +57,17 @@ _LGB_PARAMS = dict(
     lambda_l1=0.5,
     lambda_l2=0.5,
     verbosity=-1,
+    # Explicit rather than relying on LightGBM's defaults (AUDIT.md D19).
+    seed=7,
+    deterministic=True,
+    force_col_wise=True,
 )
+
+#: The upper tail beyond q0.95 decays no faster than an e-fold every this many units.
+#: Rows where q0.90 ~ q0.95 produced e-fold scales under 8 yards and probabilities like
+#: 5e-4 for p95 + 20 — a near-certainty claim from two almost-equal fitted numbers
+#: (AUDIT.md B15). 8 is the scale below which the audit found the tail fragile.
+MIN_TAIL_SCALE = 8.0
 
 
 def _split_validation(n_rows: int, val_frac: float = 0.15) -> tuple[np.ndarray, np.ndarray]:
@@ -143,29 +156,38 @@ def yards_survival(values: np.ndarray, t) -> np.ndarray:
     cdf = l_lo + frac * (l_hi - l_lo)
 
     tail_rows = np.where(is_tail)[0]
-    for i in tail_rows:
-        v = values[i]
-        v_top, l_top = v[-1], levels[-1]
-        surv_top = 1.0 - l_top
-        # walk left from the second-to-last point for the nearest distinct value
-        j = k - 2
-        while j >= 0 and v[j] >= v_top:
-            j -= 1
-        if j < 0 or surv_top <= 0:
-            # degenerate (all top quantiles tied, or top quantile already ~certain):
-            # treat as a near-point-mass at v_top with a thin, fast-decaying tail.
-            cdf[i] = 1.0 if t_arr[i] > v_top else l_top
-            continue
-        v_prev, l_prev = v[j], levels[j]
-        surv_prev = 1.0 - l_prev
-        slope = (np.log(max(surv_top, 1e-9)) - np.log(max(surv_prev, 1e-9))) / (v_top - v_prev)
-        if slope >= -1e-6:  # non-decaying fit artifact — fall back to a conservative decay
-            slope = -1.0 / max(v_top, 1.0)
-        surv_t = surv_top * np.exp(slope * (t_arr[i] - v_top))
-        surv_t = min(max(surv_t, 0.0), surv_top)
-        cdf[i] = 1.0 - surv_t
+    if len(tail_rows):
+        slope = _tail_slope(values[tail_rows])
+        v_top = values[tail_rows, -1]
+        surv_top = 1.0 - levels[-1]
+        surv_t = surv_top * np.exp(slope * (t_arr[tail_rows] - v_top))
+        cdf[tail_rows] = 1.0 - np.clip(surv_t, 0.0, surv_top)
 
     return 1.0 - cdf
+
+
+def _tail_slope(values: np.ndarray) -> np.ndarray:
+    """Log-survival slope of the exponential tail beyond the top quantile, per row: from
+    the top value and the nearest *distinct* value below it, decaying no faster than
+    ``MIN_TAIL_SCALE`` per e-fold. Shared by ``yards_survival`` and ``yards_mean`` so the
+    probability and the mean use the same tail (they used to differ — B15)."""
+    levels = np.asarray(QUANTILE_GRID, dtype=float)
+    values = np.asarray(values, dtype=float)
+    n, k = values.shape
+    v_top = values[:, -1]
+    surv_top = 1.0 - levels[-1]
+    slope = np.full(n, -1.0 / MIN_TAIL_SCALE)
+    for i in range(n):
+        j = k - 2
+        while j >= 0 and values[i, j] >= v_top[i]:
+            j -= 1
+        if j < 0:
+            continue  # every top quantile tied: no information, use the floor scale
+        surv_prev = 1.0 - levels[j]
+        s_ = (np.log(surv_top) - np.log(surv_prev)) / (v_top[i] - values[i, j])
+        if s_ < -1e-6:
+            slope[i] = s_
+    return np.maximum(slope, -1.0 / MIN_TAIL_SCALE)
 
 
 def yards_mean(values: np.ndarray) -> np.ndarray:
@@ -183,16 +205,8 @@ def yards_mean(values: np.ndarray) -> np.ndarray:
     seg = 0.5 * (surv[:-1] + surv[1:])[None, :] * (full_values[:, 1:] - full_values[:, :-1])
     body = seg.sum(axis=1)
 
-    v_top, l_top = values[:, -1], levels[-1]
-    v_prev, l_prev = values[:, -2], levels[-2]
-    surv_top, surv_prev = 1.0 - l_top, 1.0 - l_prev
-    tail = np.zeros(n)
-    gap = v_top - v_prev
-    decaying = gap > 1e-6
-    slope = np.full(n, -1.0)
-    slope[decaying] = (np.log(np.clip(surv_top, 1e-9, None)) - np.log(np.clip(surv_prev, 1e-9, None))) / gap[decaying]
-    slope = np.where(slope < -1e-6, slope, -1.0 / np.clip(v_top, 1.0, None))
-    tail = surv_top / (-slope)
+    surv_top = 1.0 - levels[-1]
+    tail = surv_top / (-_tail_slope(values))
     return body + tail
 
 

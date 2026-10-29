@@ -80,7 +80,26 @@ def fetch_weekly() -> pl.DataFrame:
             f"rankings schema changed — missing {missing}. Present: {sorted(df.columns)}"
         )
     keep = [c for c in _KEEP if c in df.columns]
-    return df.select(keep)
+    return _blank_suspicious_text(df.select(keep))
+
+
+#: Free-text columns written by a third party. They are displayed, never parsed, but
+#: get the same instruction-shaped-text check the news feeds do (AUDIT.md E12).
+_FREE_TEXT = ("note", "tag", "recommendation")
+
+
+def _blank_suspicious_text(df: pl.DataFrame) -> pl.DataFrame:
+    from gridiron.ingest import news
+
+    for col in (c for c in _FREE_TEXT if c in df.columns):
+        flags = [bool(v) and news.is_suspicious(str(v), "") for v in df[col].to_list()]
+        n = sum(flags)
+        if n:
+            logger.warning("rankings: %d %r value(s) looked instruction-shaped — blanked, not stored", n, col)
+            df = df.with_columns(
+                pl.when(pl.Series(flags)).then(pl.lit(None, dtype=pl.Utf8)).otherwise(pl.col(col).cast(pl.Utf8)).alias(col)
+            )
+    return df
 
 
 def ingest_rankings(refresh: bool = True) -> dict:

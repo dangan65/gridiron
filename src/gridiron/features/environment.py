@@ -35,7 +35,14 @@ kickoff. PROJECT.md's "use the last quote before kickoff, not a closing line pul
 after" caveat is a live-ingestion-process rule (don't fetch this week's number a day
 late), not a rule this table can violate historically.
 
-## Wind — never imputed (D-0007)
+## Wind — never imputed (D-0007), and not a model input (D-0054)
+
+``wind``, ``temp`` and ``wind_is_missing`` stay in the features table (contract), but the
+stage-two models no longer train on them (``models/dataset.py``). Weather comes from
+play-by-play, so for every upcoming game all three are missing, while in training
+"missing" overwhelmingly meant "dome" — the same feature meant different things at fit
+and serve (D-0041). ``is_indoor`` (from ``schedules.roof``, known ahead) carries the
+honest part of that signal.
 
 ``wind_is_missing = (wind IS NULL)``, unconditionally — including domes/closed roofs,
 where `wind` is structurally null (not a genuine gap). This is deliberate: `is_indoor`
@@ -77,14 +84,28 @@ import polars as pl
 _POSITIONS = ("QB", "RB", "WR", "TE")
 
 _TEAM_SQL = """
-WITH team_game AS (
+-- A retractable-roof stadium's roof state is only recorded once the game is played, so
+-- an upcoming game there had roof = NULL and is_indoor = NULL (19% of week-5 rows),
+-- a state training never saw (AUDIT.md A8). Such a game takes the stadium's most common
+-- recorded state. A game with its own recorded roof always keeps it.
+WITH stadium_roof AS (
+    SELECT stadium_id, mode(roof) AS modal_roof
+    FROM schedules WHERE roof IS NOT NULL
+    GROUP BY stadium_id
+),
+sched AS (
+    SELECT s.*, COALESCE(s.roof, sr.modal_roof) AS roof_filled
+    FROM schedules s LEFT JOIN stadium_roof sr USING (stadium_id)
+    WHERE s.game_type = 'REG' AND s.season BETWEEN {lo} AND {hi}
+),
+team_game AS (
     SELECT season, week, home_team AS team, away_team AS opponent_team,
-           spread_line, total_line, wind, temp, roof
-    FROM schedules WHERE season BETWEEN {lo} AND {hi}
+           spread_line, total_line, wind, temp, roof_filled AS roof
+    FROM sched
     UNION ALL
     SELECT season, week, away_team AS team, home_team AS opponent_team,
-           -spread_line AS spread_line, total_line, wind, temp, roof
-    FROM schedules WHERE season BETWEEN {lo} AND {hi}
+           -spread_line AS spread_line, total_line, wind, temp, roof_filled AS roof
+    FROM sched
 )
 SELECT
     season, week, team, opponent_team,

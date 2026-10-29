@@ -1,7 +1,7 @@
 [project]
 name = "gridiron"
 version = "0.1.0"
-description = "Local NFL player-prop projection engine — own projections, own lines, own confidence intervals"
+description = "Local NFL player projections as calibrated probability distributions, with a weekly board — research only"
 requires-python = ">=3.12"
 dependencies = [
     "nflreadpy>=0.1.5",
@@ -10,18 +10,21 @@ dependencies = [
     "duckdb>=1.1",
     "lightgbm>=4.5",
     "scikit-learn>=1.5",
-    "statsmodels>=0.14",
+    "numpy>=1.26",           # imported directly across models/, signals/, backtest/
     "scipy>=1.14",
     "shap>=0.46",
     "typer>=0.15",
     "httpx>=0.27",
     "feedparser>=6.0",       # RSS for injury/news text
+    "playwright>=1.47",
 ]
 
 [project.scripts]
 gridiron = "gridiron.cli:app"
 
-[project.optional-dependencies]
+# A dependency group, not an extra: `uv sync` / `uv run` install it by default, so
+# `make setup && make test` works on a cold clone (AUDIT.md D9).
+[dependency-groups]
 dev = ["pytest>=8.3", "ruff>=0.7"]
 
 [build-system]

@@ -33,7 +33,9 @@ from gridiron.ingest import warehouse as wh
 # D-0041, which is a real open problem about what that flag *means* at inference.
 LEGITIMATELY_UNKNOWABLE = {"wind", "temp"}
 
-NULL_SPIKE_TOLERANCE = 0.30
+# Was 0.30, which let `is_indoor` go 0% -> 19% null on an unplayed week and pass
+# (AUDIT.md A4). Anything legitimately unknowable is named above instead.
+NULL_SPIKE_TOLERANCE = 0.05
 
 
 @pytest.fixture(scope="module")
@@ -43,53 +45,72 @@ def con():
     connection.close()
 
 
-def _played_and_unplayed_week(con: duckdb.DuckDBPyConnection) -> tuple[int, int, int]:
-    """The most recent ``(season, played_week, unplayed_week)`` where the unplayed week
-    still has feature rows built.
+def _live_weeks(con: duckdb.DuckDBPyConnection) -> tuple[int, int, int]:
+    """``(season, played_week, unplayed_week)`` for the live season.
 
-    "Unplayed" is judged per game via ``schedules.result IS NULL``, not by snap-count
-    presence for the week. A week is routinely part-played — on 2026-09-27 the Thursday
-    game was final while thirty teams had not kicked off — and week-granular logic calls
-    such a week "played" the instant the first game's snap counts land, which hides
-    exactly the state this guard exists to check.
-
-    Skips rather than fails when the next unplayed week has no features yet: nflverse
-    publishes weekly rosters ahead of only so many weeks, so having no rows for week N+1
-    is a data-availability fact, not a defect.
+    - **Live season:** the latest season with both a completed and an unplayed REG game.
+      None (offseason) is the only reason to skip.
+    - **unplayed_week:** the earliest week with any game not yet final.
+    - **played_week:** the latest week strictly before it in which *every* game is
+      final. The old helper took ``MAX(played week <= unplayed week)``, which is the
+      unplayed week itself from Thursday night to Monday — the guard then compared a
+      week with itself (AUDIT.md A4).
     """
-    rows = con.execute(
+    row = con.execute(
         """
-        WITH unplayed AS (
-            SELECT DISTINCT season, week FROM schedules
-            WHERE game_type = 'REG' AND result IS NULL
+        WITH g AS (SELECT season, week, result FROM schedules WHERE game_type = 'REG'),
+        live AS (
+            SELECT MAX(season) AS season FROM g
+            WHERE season IN (SELECT season FROM g WHERE result IS NULL)
+              AND season IN (SELECT season FROM g WHERE result IS NOT NULL)
         ),
-        played AS (
-            SELECT DISTINCT season, week FROM schedules
-            WHERE game_type = 'REG' AND result IS NOT NULL
+        u AS (SELECT MIN(g.week) AS w FROM g, live WHERE g.season = live.season AND g.result IS NULL),
+        full_weeks AS (
+            SELECT g.week FROM g, live WHERE g.season = live.season
+            GROUP BY g.week HAVING COUNT(*) = COUNT(g.result)
         )
-        SELECT u.season, MAX(p.week) AS played_week, MIN(u.week) AS unplayed_week
-        FROM unplayed u JOIN played p ON p.season = u.season
-        WHERE p.week <= u.week
-        GROUP BY u.season ORDER BY u.season DESC
+        SELECT live.season, (SELECT MAX(f.week) FROM full_weeks f, u WHERE f.week < u.w), u.w
+        FROM live, u
         """
-    ).fetchall()
-    for season, played_week, unplayed_week in rows:
-        n = con.execute(
-            "SELECT COUNT(*) FROM features WHERE season = ? AND week = ?",
-            [int(season), int(unplayed_week)],
-        ).fetchone()[0]
-        if n:
-            return int(season), int(played_week), int(unplayed_week)
-    pytest.skip("no season has an unplayed week with features built for it yet")
+    ).fetchone()
+    if row is None or row[0] is None or row[1] is None:
+        pytest.skip("offseason: no season with both completed and unplayed games")
+    return int(row[0]), int(row[1]), int(row[2])
 
 
-def test_features_exist_for_an_unplayed_week(con) -> None:
-    """The table must have rows for the week we actually want to predict."""
-    season, _, unplayed = _played_and_unplayed_week(con)
+def _played_and_unplayed_week(con: duckdb.DuckDBPyConnection) -> tuple[int, int, int]:
+    """As ``_live_weeks``, for tests that need feature rows on the unplayed week. Those
+    skip when the week has none; ``test_features_exist_for_an_unplayed_week`` is the one
+    that fails for it, so a missing skeleton is reported once, as a failure."""
+    season, played, unplayed = _live_weeks(con)
     n = con.execute(
         "SELECT COUNT(*) FROM features WHERE season = ? AND week = ?", [season, unplayed]
     ).fetchone()[0]
-    assert n > 0, f"features has no rows at all for {season} week {unplayed} (unplayed)"
+    if not n:
+        pytest.skip(f"no feature rows for {season} wk{unplayed} — see test_features_exist_for_an_unplayed_week")
+    return season, played, unplayed
+
+
+def test_features_exist_for_an_unplayed_week(con) -> None:
+    """The table must have rows for the week we actually want to predict. Used to skip
+    in exactly the case it exists to catch: a feature build that emits no rows for the
+    upcoming week (mutation-tested by the audit: an inner JOIN to snap counts gave '4
+    skipped', exit 0). It skips only when nflverse has not published that week's rosters
+    yet — a data-availability fact, not a defect."""
+    season, _, unplayed = _live_weeks(con)
+    n_roster = con.execute(
+        "SELECT COUNT(*) FROM rosters_weekly WHERE season = ? AND week = ? AND game_type = 'REG'",
+        [season, unplayed],
+    ).fetchone()[0]
+    if not n_roster:
+        pytest.skip(f"nflverse has not published rosters for {season} wk{unplayed} yet")
+    n = con.execute(
+        "SELECT COUNT(*) FROM features WHERE season = ? AND week = ?", [season, unplayed]
+    ).fetchone()[0]
+    assert n > 0, (
+        f"rosters exist for {season} wk{unplayed} (unplayed) but features has no rows — "
+        f"the D-0039 row-skeleton bug"
+    )
 
 
 def test_no_feature_null_spikes_on_an_unplayed_week(con) -> None:

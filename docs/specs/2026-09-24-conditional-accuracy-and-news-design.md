@@ -1,5 +1,10 @@
 # Conditional accuracy + news surface — design
 
+> **Superseded in part.** E4 (early-season shrinkage, "ACCEPTED" below) was **disabled by
+> D-0049** — it was validated on a population it is not served to. The board's "If he
+> plays" column is now `E[X | active]`, not `E[X | used]` (D-0053). The "current season
+> always re-pulls" item below was implemented on 2026-10-15 (D-0055).
+
 **Date:** 2026-09-24 · **Status:** awaiting user review · **Approach:** 2 of 3 (presentation
 fix plus targeted feature experiments), approved in conversation.
 

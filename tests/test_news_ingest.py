@@ -1,25 +1,16 @@
 """Tests for gridiron.ingest.news.
 
 Pattern-detection and archive/idempotency logic are pure unit tests. One integration
-test does a real fetch of a single keyless RSS feed and is skipped if the sandbox has
-no network reachability, rather than failing the whole suite on an offline machine.
+test does a real fetch of a single keyless RSS feed; it is marked ``network`` and only
+runs with ``pytest --run-network`` (see tests/conftest.py).
 """
 
 from __future__ import annotations
 
-import httpx
 import polars as pl
 import pytest
 
 from gridiron.ingest import news
-
-
-def _network_available() -> bool:
-    try:
-        httpx.get("https://www.espn.com/espn/rss/nfl/news", timeout=5.0)
-        return True
-    except httpx.TransportError:
-        return False
 
 
 def test_scan_suspicious_flags_instruction_shaped_text(tmp_path, monkeypatch) -> None:
@@ -83,7 +74,7 @@ def test_fetch_source_raises_on_zero_entries(monkeypatch) -> None:
         news.fetch_source("empty_feed", "http://feed.example/empty")
 
 
-@pytest.mark.skipif(not _network_available(), reason="no network reachability in this environment")
+@pytest.mark.network
 def test_fetch_source_real_espn_feed() -> None:
     df = news.fetch_source("espn_nfl", news.DEFAULT_FEEDS["espn_nfl"])
     assert df.height > 0

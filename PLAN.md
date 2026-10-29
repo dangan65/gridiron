@@ -1,5 +1,10 @@
 # Orchestration Plan
 
+> **Historical plan.** Phases 0-5 are built; **Phases 6-7 as written below are cancelled
+> (D-0048)** — no posted lines, no de-vig, no EV. The weekly projections board and
+> `gridiron weekly` replaced Phase 7. Read `STATUS.md` for the current state; do not
+> build from the Phase 6-7 sections.
+
 The orchestrator works these phases in order. Each lists the agents to dispatch and the Definition
 of Done that the orchestrator verifies before moving on.
 
@@ -199,7 +204,7 @@ least eight seasons walk-forward. The orchestrator rules on every finding; overr
 
 ---
 
-## Phase 6 — Lines and EV
+## Phase 6 — Lines and EV  *(CANCELLED, D-0048 — do not build)*
 
 **Agents:** `data-ingest` (parser) — blocked on Phase 5 passing
 
@@ -221,7 +226,7 @@ and timestamp.
 
 ---
 
-## Phase 7 — Report and the weekly loop
+## Phase 7 — Report and the weekly loop  *(CANCELLED as written, D-0048 — replaced by the projections board and `gridiron weekly`)*
 
 **Agents:** `data-ingest` + `signal-analyst`
 

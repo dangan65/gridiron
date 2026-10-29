@@ -1,0 +1,58 @@
+{
+  "generated_at": "2026-10-16",
+  "seasons_scored": [
+    2017,
+    2018,
+    2019,
+    2020,
+    2021,
+    2022,
+    2023,
+    2024,
+    2025,
+    2026
+  ],
+  "n_rows_scored": 78552,
+  "coverage_two_sided_calibrated": {
+    "rushing_yards": {
+      "coverage": 0.7357743097238896,
+      "ci_lo_95": 0.7261984186762864,
+      "ci_hi_95": 0.7451328338879573,
+      "n": 8330
+    },
+    "receiving_yards": {
+      "coverage": 0.7596389099805956,
+      "ci_lo_95": 0.7518628945950772,
+      "ci_hi_95": 0.7672466800828877,
+      "n": 11853
+    },
+    "receptions": {
+      "coverage": 0.7837016863936315,
+      "ci_lo_95": 0.7753295019231976,
+      "ci_hi_95": 0.7918456462857308,
+      "n": 9547
+    }
+  },
+  "mae_vs_baseline": {
+    "rushing_yards": {
+      "mae_model": 5.756158320674367,
+      "mae_baseline": 5.747685742996626,
+      "n": 78552
+    },
+    "receiving_yards": {
+      "mae_model": 12.058753692367391,
+      "mae_baseline": 12.351485243115444,
+      "n": 78552
+    },
+    "receptions": {
+      "mae_model": 0.9595025455511731,
+      "mae_baseline": 0.9835295939844518,
+      "n": 78552
+    }
+  },
+  "calibrator_agreement": {
+    "agree": true,
+    "max_abs_diff": 0.0,
+    "same_methods": true
+  }
+}

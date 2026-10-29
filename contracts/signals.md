@@ -67,10 +67,10 @@ The core row. One per rostered skill player per week.
 | Field | Type | Definition |
 |---|---|---|
 | `p_active` | float | calibrated probability the player is active |
-| `report_status` | enum | `Out` / `Doubtful` / `Questionable` / null |
+| `report_status` | enum | `Out` / `Doubtful` / `Questionable` / `NoReport` (no designation on file) / `Note` (2 rows upstream, treated as no designation); null only on the 96 schedule-anomaly rows |
 | `practice_status` | enum | final practice designation, as recorded |
 | `p_active_source` | enum | `report` / `roster` / `prior` |
-| `observed_at` | timestamp | from `date_modified`, floored to the report day |
+| `observed_at` | timestamp | the report row's raw `date_modified` (UTC). When there is none (every 2025-26 row upstream) it is kickoff − 4 days. A row whose own timestamp is at or after kickoff is **dropped** (D-0055). Kickoffs are US/Eastern. |
 | `backtestable` | bool | true |
 
 **`Questionable` is calibrated from history, never assigned.** It is the bucket that
@@ -136,7 +136,7 @@ a form with honest timestamps.
 | Field | Type | Definition |
 |---|---|---|
 | `role_change_description` | string | what changed, in plain text |
-| `role_change_direction` | enum | `up` / `down` / `unclear` |
+| `role_change_direction` | enum | `promotion` / `demotion` / `unclear` |
 | `role_change_evidence` | string | the source span the rule matched on |
 | `source_url` | string | provenance |
 | `observed_at` | timestamp | feed publication time |
@@ -177,3 +177,15 @@ pipeline behavior except by being parsed into the typed fields above.
 - No depth-chart position presented as backtestable.
 - No signal without an `observed_at`.
 - No `p_active` for `Questionable` that was chosen rather than measured.
+
+---
+
+## Amendments, 2026-10-15 (AUDIT.md C10/A12, D-0052, D-0055)
+
+- **Common columns not listed above:** `signal_id` (deterministic hash of the natural
+  key, so a rebuild overwrites rather than duplicates) and `supersedes` (null today).
+- **`backtestable` is enforced:** the features join reads only `backtestable` rows.
+- **`beneficiary`:** triggered by an Out/Doubtful designation on that week's report, for
+  played and unplayed weeks alike; `expected_uplift` is the pair's control estimate from
+  strictly earlier weeks; `absence_trigger` is always `report`. See D-0052.
+

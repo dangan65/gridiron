@@ -1,10 +1,11 @@
 """gridiron — typer CLI entry point.
 
-Phase 1 implements ``ingest`` end to end (nflverse + news -> Parquet cache -> DuckDB
-views). Phase 2 (``signals``), Phase 3 (``features``), and Phase 4 (``train`` /
-``project``) are implemented. Every command past Phase 4 is a stub that fails loud
-with a clear "not built yet" message and a nonzero exit code, so `make <target>` fails
-clearly rather than with an ImportError or, worse, silently doing nothing.
+Pipeline: ``ingest`` (nflverse + news -> Parquet cache -> DuckDB views) -> ``signals``
+-> ``features`` -> ``train`` -> ``calibrate`` (the gate) -> ``report`` (the weekly
+board). ``weekly`` chains the live part. Read-only fantasy views: ``fantasy``,
+``waivers``, ``rankings``.
+
+The posted-lines / EV scope was cancelled (D-0048); its stub commands were removed.
 """
 
 from __future__ import annotations
@@ -30,21 +31,14 @@ from gridiron.signals import build as signals_build
 app = typer.Typer(add_completion=False, help="Gridiron — local NFL player-prop projection engine.")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# httpx logs every request URL at INFO, query string included. The CBS fantasy API
+# takes its access token as a query parameter, so at INFO the token was written to
+# stderr — and under cron, to a log file (AUDIT.md E9). Never lower these.
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 logger = logging.getLogger("gridiron.cli")
 
-_KNOWN_SOURCES = {"nflverse", "news", "lines", "weather"}
-_NOT_YET_BUILT = {
-    "lines": (
-        "posted prop lines are hand-pasted into data/lines/inbox/ and parsed by "
-        "'gridiron lines parse' — this lands in Phase 6, blocked on the Phase 5 "
-        "calibration gate. See contracts/lines.md."
-    ),
-    "weather": (
-        "forecast weather (Open-Meteo) is keyless but only needed for upcoming games "
-        "and is not built in Phase 1 — history comes entirely from load_pbp/"
-        "load_schedules, already covered by the 'nflverse' source."
-    ),
-}
+_KNOWN_SOURCES = {"nflverse", "news"}
 
 
 def _parse_seasons(season: int | None, seasons: str | None) -> list[int]:
@@ -65,11 +59,10 @@ def ingest(
     week: int | None = typer.Option(
         None, help="Informational only in Phase 1 — nflverse tables are ingested at season grain."
     ),
-    sources: str = typer.Option(
-        "nflverse", help="Comma-separated: nflverse, news. 'lines'/'weather' are not built yet."
-    ),
+    sources: str = typer.Option("nflverse", help="Comma-separated: nflverse, news."),
     refresh: bool = typer.Option(
-        False, "--refresh", help="Force re-pull even if the Parquet cache already covers the season."
+        False, "--refresh",
+        help="Re-pull finished seasons from the network too. The current season is always re-pulled.",
     ),
 ) -> None:
     """Pull nflverse tables (and optionally news RSS) into the Parquet cache, then
@@ -80,11 +73,6 @@ def ingest(
     unknown = wanted - _KNOWN_SOURCES
     if unknown:
         raise typer.BadParameter(f"unknown source(s): {sorted(unknown)} — known: {sorted(_KNOWN_SOURCES)}")
-
-    for not_yet, why in _NOT_YET_BUILT.items():
-        if not_yet in wanted:
-            typer.echo(f"gridiron: '{not_yet}' source requested but not built yet — {why}", err=True)
-            wanted.discard(not_yet)
 
     if "nflverse" in wanted:
         typer.echo(f"ingesting nflverse tables for seasons {years} (refresh={refresh})")
@@ -108,6 +96,8 @@ def ingest(
         news_summary = news_ingest.ingest_news()
         for source, counts in news_summary["sources"].items():
             typer.echo(f"  {source}: {counts}")
+        if news_summary.get("failed"):
+            typer.echo(f"  unavailable this run: {sorted(news_summary['failed'])}", err=True)
         if news_summary["total_new"] == 0:
             typer.echo("  (0 new items — idempotent re-run or feeds unchanged since last pull)")
 
@@ -150,16 +140,6 @@ def signals(
     typer.echo("done.")
 
 
-# --- stubs for later phases -------------------------------------------------------
-# Each fails loud with a clear message rather than silently doing nothing or raising
-# an ImportError, so `make <target>` on an unstarted phase is unambiguous.
-
-
-def _stub(command: str, phase: str) -> None:
-    typer.echo(f"gridiron: '{command}' is not implemented yet — lands in {phase}.", err=True)
-    raise typer.Exit(code=1)
-
-
 @app.command()
 def features(
     season: int | None = typer.Option(None, help="Single season to build features for, e.g. 2025."),
@@ -190,19 +170,16 @@ def features(
 
 
 @app.command()
-def train(
-    season: int | None = typer.Option(None, help="Informational — Phase 4 always trains walk-forward over full history."),
-    seasons: str | None = typer.Option(None, help="Comma-separated seasons, e.g. 2016,2017,2018."),
-) -> None:
-    """Phase 4: fit the two-stage distributional models (LightGBM quantile grid for
-    rushing/receiving yards, negative binomial for receptions) walk-forward over the
-    full warehouse history, then a final production fit saved to models/. Stage one
-    (P(active), P(used | active)) is consumed from Phase 2's signals table via the
-    features table, never rebuilt here."""
-    years = _parse_seasons(season, seasons) if (season is not None or seasons) else None
+def train() -> None:
+    """Phase 4: fit the composed distributional models (LightGBM quantile grid for
+    rushing/receiving yards, negative binomial for receptions, the per-position
+    not-used term) walk-forward over every completed game in the warehouse, then a
+    final production fit saved to models/ with provenance. Stage one (P(active),
+    P(used | active)) is consumed from the signals table via the features table."""
+    # No season argument: it used to accept --seasons and ignore it (AUDIT.md B11).
     con = warehouse_mod.open_warehouse()
     try:
-        summary = train_mod.run_training(con, years or [])
+        summary = train_mod.run_training(con)
     finally:
         con.close()
 
@@ -257,14 +234,14 @@ def project(
     threshold: float = typer.Option(..., help="e.g. 45.5"),
     explain: bool = typer.Option(False, "--explain", help="Print per-feature SHAP attribution too."),
 ) -> None:
-    """P(X > threshold) for one player-week, from the trained Phase 4 artifacts.
-    P(X > t) = P(active and used) x P(X > t | used) — the composed contract, queryable
-    at any real threshold, not interpolated from stored quantiles."""
-    con = warehouse_mod.open_warehouse()
+    """Calibrated P(X > threshold) for one player-week, from the trained artifacts
+    (composition in models/compose.py). Yards survival is interpolated on the 9-point
+    quantile grid with exponential tails; receptions are negative binomial."""
+    con = warehouse_mod.open_warehouse(read_only=True)
     try:
-        row = con.sql(
-            f"SELECT * FROM features WHERE season = {season} AND week = {week} "
-            f"AND player_id = '{player_id}'"
+        row = con.execute(
+            "SELECT * FROM features WHERE season = ? AND week = ? AND player_id = ?",
+            [season, week, player_id],
         ).pl()
     finally:
         con.close()
@@ -275,6 +252,9 @@ def project(
 
     predictor = dist_mod.Predictor.load()
     p_over = predictor.predict_over(row, target, threshold)[0]
+    if p_over != p_over:  # NaN: an UNPRICED slice
+        typer.echo(f"P({target} > {threshold}) is not served for this position (D-0036).")
+        raise typer.Exit(code=2)
     typer.echo(f"P({target} > {threshold}) = {p_over:.4f}")
 
     if explain:
@@ -286,15 +266,14 @@ def project(
 
 @app.command()
 def calibrate(
-    seasons: str | None = typer.Option(None, help="Informational — Phase 5 always walks forward over full warehouse history."),
-    report: str | None = typer.Option("reports/calibration.html", help="Output path for the HTML report."),
+    report: str = typer.Option("reports/calibration.html", help="Output path for the HTML report."),
 ) -> None:
-    """Phase 5, the calibration gate. Independent season-granular walk-forward over
-    the composed probability P(active) x P(used|active) x P(X>t|used), dense threshold
-    calibration, interval coverage, P(active) calibrated separately, MAE/RMSE vs the
-    naive baseline, segment breakouts, a fresh leakage audit, and a static
-    'where this is weakest' / 'open findings' section. Writes reports/calibration.html
-    (or --report). Nothing downstream (Phase 6) is permitted to run until this passes."""
+    """Phase 5, the calibration gate: independent season-granular walk-forward over the
+    composed probability, completed games only, dense threshold calibration, interval
+    coverage, P(active) calibrated separately, MAE vs the naive baseline, segment
+    breakouts, a calibrator-agreement check against the served models, and a fresh
+    leakage audit. Writes the HTML report and ``reports/calibration_summary.json``, which
+    the weekly board quotes its measured figures from."""
     con = warehouse_mod.open_warehouse()
     try:
         result = calib_mod.run_full_report(con)
@@ -303,46 +282,128 @@ def calibrate(
 
     verdict_html, findings_html, open_findings_html = findings_mod.build_narrative_sections(result)
 
-    out_path = (PROJECT_ROOT / report) if report and not report.startswith("/") else __import__("pathlib").Path(report or "reports/calibration.html")
+    out_path = Path(report) if Path(report).is_absolute() else PROJECT_ROOT / report
     calib_report.render_html(result, findings_html, open_findings_html, verdict_html, out_path)
+    summary_path = write_calibration_summary(result, out_path.parent / "calibration_summary.json")
 
     lo, hi = result["seasons_scored"][0], result["seasons_scored"][-1]
-    typer.echo(f"Phase 5 calibration: walk-forward {lo}-{hi} ({len(result['seasons_scored'])} seasons), n={result['n_rows_scored']:,}")
+    typer.echo(f"calibration gate: walk-forward {lo}-{hi} ({len(result['seasons_scored'])} seasons), n={result['n_rows_scored']:,}")
+    # Two-sided, calibrated: the measured interval figure. The naive pooled number is
+    # never quoted as coverage (D-0038), and this line once crashed on it (AUDIT.md B5).
     for target, t in result["targets"].items():
-        cov = t["interval_coverage_pooled"]
-        typer.echo(f"  {target}: p10-p90 coverage {cov['coverage']:.1%} [{cov['ci_lo_95']:.1%}, {cov['ci_hi_95']:.1%}] (target 80%)")
+        cov = t["calibrated"]["interval_coverage_two_sided_subset"]
+        typer.echo(
+            f"  {target}: p10-p90 two-sided coverage (calibrated) {cov['coverage']:.1%} "
+            f"[{cov['ci_lo_95']:.1%}, {cov['ci_hi_95']:.1%}], n={cov['n']:,} — against an 80% target"
+        )
+    agreement = result.get("production_calibrator_agreement", {})
+    typer.echo(f"  served calibrators agree with the gate: {bool(agreement.get('agree'))} "
+               f"(max |diff| {agreement.get('max_abs_diff', float('nan')):.3f})")
     typer.echo(f"report written to {out_path}")
+    typer.echo(f"summary written to {summary_path}")
     typer.echo("done.")
 
 
-@app.command()
-def backtest(seasons: str | None = typer.Option(None), report: str | None = typer.Option(None)) -> None:
-    _stub("backtest", "Phase 5 (the calibration gate)")
+def write_calibration_summary(result: dict, path: Path) -> Path:
+    """The handful of gate figures other surfaces quote, so none of them is typed by hand
+    (AUDIT.md B12)."""
+    import json
+    from datetime import UTC, datetime
+
+    summary = {
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%d"),
+        "seasons_scored": result["seasons_scored"],
+        "n_rows_scored": result["n_rows_scored"],
+        "coverage_two_sided_calibrated": {
+            t: {k: v[k] for k in ("coverage", "ci_lo_95", "ci_hi_95", "n")}
+            for t, v in ((t, r["calibrated"]["interval_coverage_two_sided_subset"]) for t, r in result["targets"].items())
+        },
+        "mae_vs_baseline": {
+            t: {k: r.get("mae_rmse_pooled", {}).get(k) for k in ("mae_model", "mae_baseline", "n")}
+            for t, r in result["targets"].items()
+        },
+        "calibrator_agreement": {
+            k: result.get("production_calibrator_agreement", {}).get(k) for k in ("agree", "max_abs_diff", "same_methods")
+        },
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(summary, indent=2, default=str))
+    return path
 
 
-@app.command()
-def ev(season: int | None = typer.Option(None), report: str | None = typer.Option(None)) -> None:
-    _stub("ev", "Phase 6 (lines + de-vig + EV)")
+def _resolve_season_week(con, season: int | None, week: int | None) -> tuple[int, int]:
+    from gridiron.ingest.nflverse import current_nfl_season
+    from gridiron.report import week as week_report
+
+    season = season if season is not None else current_nfl_season()
+    if week is None:
+        week = week_report.next_unplayed_week(con, season)
+        if week is None:
+            typer.echo(f"no unplayed week in {season} in the data on disk; pass --week", err=True)
+            raise typer.Exit(code=1)
+    return season, week
 
 
 @app.command()
 def report(
-    season: int = typer.Option(..., help="Season to project, e.g. 2026"),
-    week: int = typer.Option(..., help="Week to project"),
+    season: int | None = typer.Option(None, help="Season; defaults to the current one"),
+    week: int | None = typer.Option(None, help="Week; defaults to the next unplayed week"),
     out: str | None = typer.Option(None, help="Output path; defaults to reports/week.html"),
 ) -> None:
-    """Generate the weekly projections board as static HTML (no server, by design)."""
-    from gridiron.ingest import warehouse as wh
+    """Generate the weekly projections board as static HTML (no server, by design).
+    Without --week it builds the next unplayed week."""
+    # The Makefile used to pass WEEK=3 whatever the date (AUDIT.md H6).
     from gridiron.report import week as week_report
 
-    out_path = Path(out) if out else week_report.default_out_path()
-    con = wh.open_warehouse()
+    con = warehouse_mod.open_warehouse(read_only=True)
     try:
+        season, week = _resolve_season_week(con, season, week)
+        out_path = (Path(out) if Path(out).is_absolute() else PROJECT_ROOT / out) if out else week_report.default_out_path()
         written = week_report.build_report(season, week, con, out_path)
     finally:
         con.close()
-    typer.echo(f"wrote {written}")
-    typer.echo(f"open {written}")
+    typer.echo(f"wrote {written} ({season} week {week})")
+
+
+@app.command()
+def weekly(
+    season: int | None = typer.Option(None, help="Season; defaults to the current one"),
+    week: int | None = typer.Option(None, help="Week; defaults to the next unplayed week"),
+    retrain: bool = typer.Option(False, "--retrain", help="Also retrain the models (then re-run `calibrate`)."),
+) -> None:
+    """The weekly loop: re-pull the current season and the news feeds, rebuild signals
+    and features, (optionally) retrain, and build the board. Run it again after the
+    Friday injury report publishes — designations move the numbers more than anything."""
+    from gridiron.ingest.nflverse import current_nfl_season
+
+    season = season if season is not None else current_nfl_season()
+    seasons = list(range(2016, season + 1))
+    typer.echo(f"[1/5] ingest: current season {season} (always re-pulled) + news")
+    nflverse_ingest.ingest_all(seasons)
+    try:
+        news_ingest.ingest_news()
+    except news_ingest.NewsIngestError as exc:
+        typer.echo(f"      news unavailable this run: {exc}", err=True)
+    typer.echo("[2/5] signals")
+    signals_build.build_signals(seasons)
+    con = warehouse_mod.open_warehouse()
+    try:
+        typer.echo("[3/5] features")
+        features_build.build_features(con, seasons)
+        if retrain:
+            typer.echo("[4/5] train")
+            train_mod.run_training(con)
+            typer.echo("      models changed — run `gridiron calibrate` before relying on the gate's figures")
+        else:
+            typer.echo("[4/5] train: skipped (pass --retrain)")
+        typer.echo("[5/5] report")
+        from gridiron.report import week as week_report
+
+        season, week = _resolve_season_week(con, season, week)
+        written = week_report.build_report(season, week, con, week_report.default_out_path())
+    finally:
+        con.close()
+    typer.echo(f"wrote {written} ({season} week {week})")
 
 
 @app.command()
@@ -366,8 +427,8 @@ def rankings(refresh: bool = typer.Option(True, help="Re-pull even if today is a
 
 @app.command()
 def waivers(
-    season: int = typer.Option(..., help="Season, e.g. 2026"),
-    week: int = typer.Option(..., help="Week to project"),
+    season: int | None = typer.Option(None, help="Season; defaults to the current one"),
+    week: int | None = typer.Option(None, help="Week; defaults to the next unplayed week"),
     platform: str | None = typer.Option(None, help="espn/cbs — excludes your own roster"),
     team: str | None = typer.Option(None, help="Your team name, if the league has several"),
     owned_below: float = typer.Option(60.0, help="Roster %% at or below which to treat as available"),
@@ -379,9 +440,13 @@ def waivers(
     from gridiron.ingest import warehouse as wh
     from gridiron.models.distribution import Predictor
 
-    con = wh.open_warehouse()
+    from gridiron.fantasy import scoring, td_estimate
+
+    con = wh.open_warehouse(read_only=True)
     try:
+        season, week = _resolve_season_week(con, season, week)
         mine: set[str] = set()
+        rules = scoring.league_rules(platform) if platform else None
         if platform:
             mapped, reason = fantasy_board.load_roster(platform, con, season, team)
             if mapped is None:
@@ -389,10 +454,18 @@ def waivers(
                 typer.echo("      showing all available players, including any you already roster.\n")
             else:
                 mine = set(mapped.gsis_ids)
-                typer.echo(f"excluding {len(mine)} players already on {mapped.team_name}\n")
+                taken, why = fantasy_board.league_rostered(platform, con, season)
+                if taken is None:
+                    typer.echo(f"excluding {len(mine)} players on {mapped.team_name} only — "
+                               f"league rosters unavailable ({why})\n")
+                else:
+                    mine = mine | taken
+                    typer.echo(f"excluding {len(mine)} players rostered in your league\n")
         table, notes = wv.build(con, season, week, Predictor.load(),
                                 rostered_gsis=mine or None,
-                                available_below=owned_below, top_n=top)
+                                available_below=owned_below, top_n=top,
+                                rules=rules,
+                                td_coefs=td_estimate.fit(con, season) if rules is not None else None)
     finally:
         con.close()
 
@@ -420,6 +493,90 @@ def waivers(
 
 
 @app.command()
+def startsit(
+    platform: str = typer.Option("all", help="espn, cbs, or all"),
+    season: int | None = typer.Option(None, help="Season; defaults to the current one"),
+    week: int | None = typer.Option(None, help="Week; defaults to the next unplayed week"),
+    team: str | None = typer.Option(None, help="Your team name, if the league has several"),
+) -> None:
+    """Start/sit for your own roster(s): best RB/WR/TE/flex lineup by expected points under
+    each league's own scoring. READ-ONLY. QB, K and D/ST are not compared (not modelled).
+    Touchdowns use an UNVALIDATED red-zone estimate, labelled as such."""
+    from gridiron.fantasy import board as fantasy_board
+    from gridiron.fantasy import scoring, td_estimate
+    from gridiron.fantasy import startsit as ss
+    from gridiron.models.distribution import Predictor
+
+    platforms = ["espn", "cbs"] if platform == "all" else [platform]
+    con = warehouse_mod.open_warehouse(read_only=True)
+    try:
+        season, week = _resolve_season_week(con, season, week)
+        features = con.execute("SELECT * FROM features WHERE season = ? AND week = ?", [season, week]).pl()
+        if features.height == 0:
+            typer.echo(f"no feature rows for {season} week {week} — run `gridiron weekly` first", err=True)
+            raise typer.Exit(code=1)
+        predictor = Predictor.load()
+        td_coefs = td_estimate.fit(con, season)
+        any_ok = False
+        for plat in platforms:
+            typer.echo(f"\n=== {plat.upper()} — {season} week {week} ===")
+            mapped, reason = fantasy_board.load_roster(plat, con, season, team)
+            if mapped is None:
+                typer.echo(f"  source unavailable — {reason}")
+                continue
+            any_ok = True
+            rules = scoring.league_rules(plat)
+            typer.echo(f"  {mapped.team_name}  |  scoring: {rules.label()}")
+            for n in rules.notes:
+                typer.echo(f"  note: {n}")
+            res = ss.recommend(mapped, ss.score_players(mapped, features, predictor, rules, td_coefs))
+            typer.echo(f"\n  {'slot':7}{'start':24}{'exp pts':>8}{'if plays':>9}{'P(act)':>7}{'TD est':>7}  status / note")
+            for r in res.rows:
+                pick, cur = r["pick"], r["current"]
+                proj = (pick or {}).get("proj") or {}
+                name = (pick or {}).get("name") or "—"
+                mark = ("  <- START" + (f" (bench {r['replaces']})" if r.get("replaces") else "")) if r["change"] else ""
+                if proj:
+                    nums = f"{proj['expected_pts']:>8.1f}{proj['pts_if_plays']:>9.1f}{proj['p_active']:>7.2f}{proj['td_est']:>7.2f}"
+                else:
+                    nums = f"{'-':>8}{'-':>9}{'-':>7}{'-':>7}"
+                status = proj.get("report_status") or ""
+                typer.echo(f"  {r['slot']:7}{str(name)[:23]:24}{nums}  {status} {r['note']}{mark}")
+            bench = [b for b in res.bench if b.get("proj")]
+            if bench:
+                typer.echo("\n  bench (expected pts): " + ", ".join(
+                    f"{b['name']} {b['proj']['expected_pts']:.1f}" for b in sorted(bench, key=lambda b: -b['proj']['expected_pts'])))
+            for n in res.notes:
+                typer.echo(f"  note: {n}")
+        typer.echo(f"\n  {td_estimate.LABEL}.")
+        typer.echo("  expected pts = P(active) x points if he plays. Yards and receptions are the calibrated model;")
+        typer.echo("  the TD term is not. QB passing, K and D/ST are not modelled and are never compared.")
+    finally:
+        con.close()
+    if not any_ok:
+        raise typer.Exit(code=1)
+
+
+@app.command("espn-login")
+def espn_login(timeout: int = typer.Option(300, help="Seconds to wait for you to sign in")) -> None:
+    """Sign in to ESPN in a browser window; your login cookies are saved to
+    .secrets/espn.json automatically. You type your password into ESPN's own page —
+    this tool never sees it, and never prints the cookies."""
+    from gridiron.fantasy import espn_login as el
+
+    typer.echo("Opening a browser window — sign in to ESPN there. It closes by itself when done.")
+    try:
+        fields = el.login(timeout_s=timeout)
+    except el.LoginFailed as exc:
+        typer.echo(f"ESPN sign-in did not complete: {exc}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(f"saved .secrets/espn.json (league {fields.get('league_id')}, team {fields.get('team_id')}, "
+               f"season {fields.get('season')}). Login values are not shown.")
+    if not fields.get("league_id"):
+        typer.echo("Add your league: put \"league_id\" (leagueId= in your league URL) in .secrets/espn.json.")
+
+
+@app.command()
 def fantasy(
     platform: str = typer.Option(..., help="espn or cbs"),
     season: int = typer.Option(..., help="Season, e.g. 2026"),
@@ -435,7 +592,7 @@ def fantasy(
     from gridiron.ingest import warehouse as wh
     from gridiron.models.distribution import Predictor
 
-    con = wh.open_warehouse()
+    con = wh.open_warehouse(read_only=True)
     try:
         mapped, reason = fantasy_board.load_roster(platform, con, season, team)
         if mapped is None:
@@ -457,7 +614,6 @@ def fantasy(
     if proj.height:
         hdr = f"  {'player':22}{'pos':4}{'slot':6}{'matchup':12}{'rec yd':>7}{'rush yd':>8}{'rec':>6}{'P(act)':>8}"
         typer.echo(hdr)
-        names = con_names = None
         for r in proj.sort("receiving_yards", descending=True).iter_rows(named=True):
             pid = r["player_id"]
             nm = next((m["name"] for m in mapped.matched if m["gsis_id"] == pid), pid)
@@ -473,20 +629,6 @@ def fantasy(
         typer.echo(f"\n  unmatched ({len(mapped.unmatched)}) — no projection available:")
         for u in mapped.unmatched:
             typer.echo(f"    {u.get('name')} ({u.get('team') or '?'} {u.get('position') or '?'})")
-
-
-@app.command()
-def weekly(season: int | None = typer.Option(None)) -> None:
-    _stub("weekly", "Phase 7 (report + weekly loop)")
-
-
-lines_app = typer.Typer(help="Posted-line archive (Phase 6).")
-app.add_typer(lines_app, name="lines")
-
-
-@lines_app.command("parse")
-def lines_parse(week_dir: str = typer.Option("data/lines/inbox")) -> None:
-    _stub("lines parse", "Phase 6 (lines + de-vig + EV)")
 
 
 if __name__ == "__main__":
