@@ -11,8 +11,8 @@
 #   reports/week.html                     the latest board
 # The raw nflverse cache (~350 MB) is re-pullable, so it rides in actions/cache instead.
 #
-# Fantasy credentials come from repository secrets as GRIDIRON_ESPN_* environment
-# variables (fantasy/credentials.py). Missing secrets make the league "unavailable" on the
+# Fantasy credentials come from repository secrets (league ID, cookies) and variables
+# (season, team ID) as GRIDIRON_ESPN_* environment variables (fantasy/credentials.py). Missing secrets make the league "unavailable" on the
 # board, never a failed run.
 name: weekly board
 
@@ -69,8 +69,10 @@ jobs:
         id: build
         env:
           GRIDIRON_ESPN_LEAGUE_ID: ${{ secrets.GRIDIRON_ESPN_LEAGUE_ID }}
-          GRIDIRON_ESPN_TEAM_ID: ${{ secrets.GRIDIRON_ESPN_TEAM_ID }}
-          GRIDIRON_ESPN_SEASON: ${{ secrets.GRIDIRON_ESPN_SEASON }}
+          # Not sensitive, so repository variables: as secrets, GitHub masked every
+          # "2026" and "6" in the logs.
+          GRIDIRON_ESPN_TEAM_ID: ${{ vars.GRIDIRON_ESPN_TEAM_ID }}
+          GRIDIRON_ESPN_SEASON: ${{ vars.GRIDIRON_ESPN_SEASON }}
           GRIDIRON_ESPN_ESPN_S2: ${{ secrets.GRIDIRON_ESPN_ESPN_S2 }}
           GRIDIRON_ESPN_SWID: ${{ secrets.GRIDIRON_ESPN_SWID }}
         run: uv run gridiron weekly
