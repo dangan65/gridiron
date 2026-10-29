@@ -1668,9 +1668,9 @@ reported as tying it.
 **Date:** 2026-10-29 · **Type:** user ruling — departs from the hosted-services rule
 
 **Scheduling.** The user chose GitHub Actions (private repo) over a local cron/launchd job
-to run `gridiron weekly` daily (`.github/workflows/weekly.yml`). This is a hosted service
+to run `gridiron weekly` Wednesday, Friday and Sunday mornings (`.github/workflows/weekly.yml`). This is a hosted service
 on a quota'd free tier (2,000 Actions minutes/month on a private repo), which the hard
-rules otherwise exclude. Nothing is billed while runs stay inside the quota; a daily run
+rules otherwise exclude. Nothing is billed while runs stay inside the quota; three runs a week
 is far under it. Recorded so the departure is a decision, not drift.
 
 What the workflow does and does not do:

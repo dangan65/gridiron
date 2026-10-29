@@ -18,7 +18,9 @@ name: weekly board
 
 on:
   schedule:
-    - cron: "0 12 * * *" # daily, 12:00 UTC — catches Friday's injury report by Saturday morning
+    # Wed, Fri, Sun at 13:00 UTC (8am ET standard time, 9am daylight time). Sunday's
+    # run is the one that carries Friday's injury report into kickoff.
+    - cron: "0 13 * * 0,3,5"
   workflow_dispatch:
 
 permissions:
