@@ -27,3 +27,6 @@ models/*.json
 .secrets/*
 !.secrets/README.md
 *.secret
+
+# Gridiron cloud: the generated API key for the local cluster. Never committed.
+cloud/.api-key

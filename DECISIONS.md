@@ -1693,3 +1693,24 @@ What the workflow does and does not do:
 Projections and Probabilities tables at the user's request. `pts_if_plays` is still
 computed — `Exp pts` is built from it — and the per-player track record still grades the
 "If he plays" prediction, since that is the number being forward-tested.
+
+## D-0058 — Kubernetes deployment layer for CSC478, in `cloud/`
+
+**Date:** 2026-11-05 · **Type:** user ruling — departs from the "no web server, no containers" rule
+
+The user's CSC478 Cloud Engineering project (Deliverable 1) deploys Gridiron as three
+FastAPI services on Kubernetes: preprocess (NodePort, API-key check), inference (3
+replicas plus a metrics sidecar) and storage (SQLite on a PersistentVolumeClaim). It lives
+entirely under `cloud/` with its own pinned requirements, images and `make cloud-*`
+targets. The CLI, the warehouse and the calibration gate are untouched, and nothing
+under `src/gridiron/` imports from it.
+
+- **The served model is the baseline, not the calibrated pipeline.** Inference averages a
+  player's last four games (`baseline-last4-v1`), as Deliverable 1 specifies. Its numbers
+  have not been through the gate and must not be read as calibrated projections.
+- **Data is a pinned snapshot**, `cloud/services/preprocess/stats.csv`, built from the
+  warehouse by `cloud/scripts/build_stats_csv.py` (2025 + 2026 thru week 7, REG, QB/RB/WR/TE).
+- **The API key** is generated into `cloud/.api-key` (gitignored) and loaded into a
+  Kubernetes Secret. It is never committed or printed.
+
+Recorded so the departure is a decision, not drift.

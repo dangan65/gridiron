@@ -73,3 +73,29 @@ prune-cache:
 
 prune-cache-yes:
 	uv run python -m gridiron.prune_cache --yes
+
+# --- cloud deployment (CSC478) -------------------------------------------------
+# Separate from the CLI above: three FastAPI services on Kubernetes. See cloud/README.md.
+.PHONY: cloud-test cloud-images cloud-cluster cloud-deploy cloud-demo cloud-down cloud-csv
+
+cloud-test:
+	uv run --no-project --python 3.12 --with-requirements cloud/services/requirements.txt \
+	  --with pytest==8.4.2 pytest -q -p no:cacheprovider cloud/tests
+
+cloud-csv:
+	uv run python cloud/scripts/build_stats_csv.py --seasons 2025,2026
+
+cloud-images:
+	cloud/scripts/images.sh
+
+cloud-cluster:
+	cloud/scripts/local-cluster.sh
+
+cloud-deploy:
+	cloud/scripts/deploy.sh
+
+cloud-demo:
+	cloud/scripts/demo.sh
+
+cloud-down:
+	cloud/scripts/local-cluster.sh delete
