@@ -1,4 +1,4 @@
-# preprocess: the single external entry point (NodePort 30080).
+# preprocess: the single external entry point (NodePort Service, k8s/app/services).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,27 +7,32 @@ metadata:
   labels: { app.kubernetes.io/name: preprocess, app.kubernetes.io/part-of: gridiron }
 spec:
   replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
   selector:
     matchLabels: { app.kubernetes.io/name: preprocess }
   template:
     metadata:
       labels: { app.kubernetes.io/name: preprocess, app.kubernetes.io/part-of: gridiron }
     spec:
+      serviceAccountName: preprocess
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
+        runAsGroup: 10001
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: app
-          image: ghcr.io/dangan65/gridiron-preprocess:0.1.0
+          image: ghcr.io/dangan65/gridiron-preprocess:0.2.0
           imagePullPolicy: IfNotPresent
           ports: [{ name: http, containerPort: 8080 }]
+          envFrom:
+            - configMapRef: { name: gridiron-config }
           env:
-            - { name: INFERENCE_URL, value: "http://inference:8080" }
-            - { name: STORAGE_URL, value: "http://storage:8080" }
-            - { name: CURRENT_SEASON, value: "2026" }
-            - { name: DOWNSTREAM_TIMEOUT_S, value: "5" }
-            # The key comes from a Secret created at deploy time, never from this file.
+            # From a Secret created at deploy time, never from a file in the repo.
             - name: API_KEY
               valueFrom:
                 secretKeyRef: { name: gridiron-api-key, key: API_KEY }
@@ -36,23 +41,17 @@ spec:
             periodSeconds: 5
           livenessProbe:
             httpGet: { path: /healthz, port: http }
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          lifecycle:
+            preStop: { exec: { command: [sleep, "5"] } }
+          # Guaranteed QoS: one replica and the only way in, so it should be the last
+          # thing evicted. Measured: ~45Mi (the stats CSV is in memory), ~140m CPU at
+          # 300 requests in 20 s.
           resources:
-            requests: { cpu: 50m, memory: 96Mi }
-            limits: { cpu: 250m, memory: 256Mi }
+            requests: { cpu: 300m, memory: 128Mi }
+            limits: { cpu: 300m, memory: 128Mi }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities: { drop: [ALL] }
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: preprocess
-  namespace: gridiron
-  labels: { app.kubernetes.io/name: preprocess, app.kubernetes.io/part-of: gridiron }
-spec:
-  type: NodePort
-  selector: { app.kubernetes.io/name: preprocess }
-  ports: [{ name: http, port: 8080, targetPort: http, nodePort: 30080 }]

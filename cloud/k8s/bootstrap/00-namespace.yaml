@@ -1,0 +1,18 @@
+# Bootstrap layer: created once by deploy.sh, before the app. Kept apart from app/ so the
+# lesson-04 reproducibility check (delete the app, apply it again) never deletes the
+# namespace, and with it the API-key Secret.
+#
+# Pod Security Standards (lesson 15): "restricted" is the strictest of the three
+# cumulative profiles (Privileged -> Baseline -> Restricted). The API server's built-in
+# PodSecurity admission rejects any Pod here that runs as root, allows privilege
+# escalation, keeps Linux capabilities, or lacks a seccomp profile.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: gridiron
+  labels:
+    app.kubernetes.io/part-of: gridiron
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

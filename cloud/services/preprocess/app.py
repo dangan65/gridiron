@@ -26,14 +26,15 @@ from pydantic import BaseModel, Field
 
 POD = socket.gethostname()
 STATS_CSV = Path(os.environ.get("STATS_CSV", Path(__file__).with_name("stats.csv")))
-INFERENCE_URL = os.environ.get("INFERENCE_URL", "http://inference:8080")
-STORAGE_URL = os.environ.get("STORAGE_URL", "http://storage:8080")
+INFERENCE_URL = os.environ.get("INFERENCE_URL", "http://inference")
+STORAGE_URL = os.environ.get("STORAGE_URL", "http://storage")
 CURRENT_SEASON = int(os.environ.get("CURRENT_SEASON", "2026"))
 TIMEOUT_S = float(os.environ.get("DOWNSTREAM_TIMEOUT_S", "5"))
 LOOKBACK_GAMES = 4
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s preprocess %(message)s")
 log = logging.getLogger("preprocess")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per probe is noise
 
 
 def load_games(path: Path) -> dict[str, list[dict]]:

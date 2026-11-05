@@ -29,6 +29,7 @@ HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "content-length",
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s metrics-sidecar %(message)s")
 log = logging.getLogger("sidecar")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per probe is noise
 
 requests_total: Counter[tuple[str, str, int]] = Counter()
 latency_buckets: Counter[float] = Counter()

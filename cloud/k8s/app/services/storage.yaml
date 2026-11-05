@@ -1,0 +1,12 @@
+# storage: internal only. Reached as http://storage (port 80) from preprocess and inference.
+# Port chain (lesson 06): Service port 80 -> targetPort "http" (containerPort 8080).
+apiVersion: v1
+kind: Service
+metadata:
+  name: storage
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: storage, app.kubernetes.io/part-of: gridiron }
+spec:
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: storage }
+  ports: [{ name: http, protocol: TCP, port: 80, targetPort: http }]

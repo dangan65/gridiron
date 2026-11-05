@@ -1714,3 +1714,32 @@ under `src/gridiron/` imports from it.
   Kubernetes Secret. It is never committed or printed.
 
 Recorded so the departure is a decision, not drift.
+
+## D-0059 — Cloud layer aligned with the CSC478 lectures; FABRIC RKE2 is the given platform
+
+**Date:** 2026-11-05 · **Type:** user ruling, extends D-0058
+
+The user asked that the cloud layer use the course's lecture material in its code and
+in its deployment reasoning. The instructor provides the FABRIC template
+(`ngo-classes/fabric`), which builds an RKE2 cluster with an NFS export on node1. That is
+the platform the course gives every student, not a departure from Deliverable 1's
+"K3s on FABRIC". k3d (K3s in Docker) remains the local rehearsal cluster.
+
+What changed in `cloud/`, each traced to a lesson in `cloud/README.md`:
+
+- Manifests split into `bootstrap/`, `app/{config,deployments,services,policy}/` and
+  `storage/{local,fabric}/`, matching the milestone deliverable layout. The app layer
+  can be deleted and reapplied (the lesson-04 reproducibility check) without touching
+  the namespace or the Secret.
+- FABRIC storage is a static NFS PV (Retain) on the course export, not a dynamic
+  provisioner. The storage pod can reschedule to any node.
+- Security: the namespace enforces Pod Security `restricted`; per-component
+  ServiceAccounts mount no API token; a read-only viewer Role; NetworkPolicies allow
+  only the designed call paths, egress included.
+- Requests and limits were set from `kubectl top` measurements. The measurement found
+  the inference exec probe costing 60-77m idle CPU; the probe was moved and slowed.
+- Services listen on 80 with targetPort 8080; config moved into a ConfigMap; images
+  bumped to 0.2.0.
+
+Verified on the local k3d cluster: all ten demo steps pass, and reprovision comes back
+clean. Not yet run on FABRIC.

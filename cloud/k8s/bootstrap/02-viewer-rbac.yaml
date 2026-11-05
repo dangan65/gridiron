@@ -1,0 +1,43 @@
+# Least-privilege human access (lessons 14-15, core RBAC).
+#
+# A read-only role for someone who needs to watch the app (a grader, a teammate, an
+# on-call reader) without being able to change it. Users -> roles -> permissions:
+# the permission set is defined once, and people are bound to it.
+#
+# Deliberately absent: secrets (the API key lives there), and every write verb
+# (create/update/patch/delete), plus exec, which would hand out a shell in a pod.
+# Check it with:
+#   kubectl auth can-i list pods        -n gridiron --as gridiron-viewer   # yes
+#   kubectl auth can-i get secrets      -n gridiron --as gridiron-viewer   # no
+#   kubectl auth can-i delete pods      -n gridiron --as gridiron-viewer   # no
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: gridiron-viewer
+  namespace: gridiron
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log, services, endpoints, configmaps, persistentvolumeclaims, events]
+    verbs: [get, list, watch]
+  - apiGroups: [apps]
+    resources: [deployments, replicasets]
+    verbs: [get, list, watch]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: gridiron-viewer
+  namespace: gridiron
+subjects:
+  # A normal user is authenticated outside Kubernetes (lesson 15: a client cert signed
+  # by the cluster CA, CN=gridiron-viewer). The binding only needs the name.
+  - kind: User
+    name: gridiron-viewer
+    apiGroup: rbac.authorization.k8s.io
+roleRef:
+  kind: Role
+  name: gridiron-viewer
+  apiGroup: rbac.authorization.k8s.io

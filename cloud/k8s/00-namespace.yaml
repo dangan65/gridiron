@@ -1,8 +1,0 @@
-# Everything Gridiron runs in its own namespace, so `kubectl delete ns gridiron`
-# removes the whole app and nothing else.
-apiVersion: v1
-kind: Namespace
-metadata:
-  name: gridiron
-  labels:
-    app.kubernetes.io/part-of: gridiron

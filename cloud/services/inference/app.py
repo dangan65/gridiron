@@ -24,13 +24,14 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 POD = socket.gethostname()
-STORAGE_URL = os.environ.get("STORAGE_URL", "http://storage:8080")
+STORAGE_URL = os.environ.get("STORAGE_URL", "http://storage")
 TIMEOUT_S = float(os.environ.get("DOWNSTREAM_TIMEOUT_S", "5"))
 MODEL_VERSION = "baseline-last4-v1"
 STATS = ("receptions", "rec_yds", "rush_yds", "td")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s inference %(message)s")
 log = logging.getLogger("inference")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per probe is noise
 
 app = FastAPI(title="gridiron-inference")
 

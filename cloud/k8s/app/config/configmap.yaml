@@ -1,0 +1,25 @@
+# Non-sensitive configuration, kept out of the images (lesson 07). One image runs in k3d
+# and on FABRIC; only this changes. The API key is NOT here: credentials go in a
+# Secret, never a ConfigMap.
+#
+# Note: Pods read env vars once, at start. After editing this, run
+#   kubectl -n gridiron rollout restart deployment/<name>
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gridiron-config
+  namespace: gridiron
+  labels: { app.kubernetes.io/part-of: gridiron }
+data:
+  # Services are addressed by DNS name, never by Pod IP or ClusterIP (lesson 06). The
+  # short name resolves inside the same namespace; the full form would be
+  # inference.gridiron.svc.cluster.local. No port: Services listen on 80.
+  INFERENCE_URL: "http://inference"
+  STORAGE_URL: "http://storage"
+  CURRENT_SEASON: "2026"
+  DOWNSTREAM_TIMEOUT_S: "5"
+  # Inside each inference pod the sidecar reaches the app over the shared loopback.
+  UPSTREAM_URL: "http://127.0.0.1:8001"
+  # On FABRIC this file lands in the course NFS export (/opt/data), so it is named for
+  # this app rather than something generic that another lab could overwrite.
+  DB_PATH: "/data/gridiron-projections.db"

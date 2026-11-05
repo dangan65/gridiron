@@ -1,0 +1,21 @@
+# preprocess: the one external entry point (lesson 04). Path from outside:
+#   <NodeIP>:30080 (nodePort) -> Service :80 (port) -> Pod :8080 (targetPort "http")
+#
+# NodePort is the "proto-LoadBalancer" from lesson 13: every node opens 30080. On FABRIC,
+# test it against a dataplane IP (192.168.1.x), not 127.0.0.1.
+#
+# externalTrafficPolicy stays at the default, Cluster, on purpose. There is one
+# preprocess replica. With Local, only the node running it would answer, and the other
+# NodePorts would refuse connections. Cluster lets any node accept and forward, at the
+# cost of an extra hop and the client's source IP being replaced by a node IP.
+apiVersion: v1
+kind: Service
+metadata:
+  name: preprocess
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: preprocess, app.kubernetes.io/part-of: gridiron }
+spec:
+  type: NodePort
+  externalTrafficPolicy: Cluster
+  selector: { app.kubernetes.io/name: preprocess }
+  ports: [{ name: http, protocol: TCP, port: 80, targetPort: http, nodePort: 30080 }]

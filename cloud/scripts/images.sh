@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../services"
 
-TAG="${TAG:-0.1.0}"
+TAG="${TAG:-0.2.0}"
 REGISTRY="${REGISTRY:-ghcr.io/dangan65}"
 # image name : source directory
 SERVICES=(preprocess:preprocess inference:inference metrics-sidecar:metrics_sidecar storage:storage)

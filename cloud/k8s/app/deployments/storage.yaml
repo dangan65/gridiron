@@ -1,0 +1,62 @@
+# storage: the only stateful tier. SQLite on the PVC `storage-data`
+# (k8s/storage/local or k8s/storage/fabric, depending on the cluster).
+#
+# Same pattern as the lesson-07 stateful-web lab: replicas 1 + Recreate. SQLite needs a
+# single writer, and the volume's access mode doesn't provide that. RWO means one *node*,
+# not one Pod, and on NFS even RWX says nothing about file locking.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: storage
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: storage, app.kubernetes.io/part-of: gridiron }
+spec:
+  replicas: 1
+  # Recreate: the old Pod is gone before the new one opens the database, so two
+  # processes never write the same file. Cost: a few seconds with no storage on update.
+  strategy: { type: Recreate }
+  revisionHistoryLimit: 5
+  selector:
+    matchLabels: { app.kubernetes.io/name: storage }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: storage, app.kubernetes.io/part-of: gridiron }
+    spec:
+      serviceAccountName: storage
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001                 # local-path: volume made writable by the app group
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: ghcr.io/dangan65/gridiron-storage:0.2.0
+          imagePullPolicy: IfNotPresent
+          ports: [{ name: http, containerPort: 8080 }]
+          envFrom:
+            - configMapRef: { name: gridiron-config }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+          # Readiness: is the volume mounted and the database answering? Until it is,
+          # the Service sends this Pod no traffic.
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          # Guaranteed QoS (requests == limits): the single copy of the data is the last
+          # thing evicted under node pressure. Measured: ~34Mi, ~50m CPU at 300 req/20 s.
+          resources:
+            requests: { cpu: 200m, memory: 128Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+      volumes:
+        - name: data
+          persistentVolumeClaim: { claimName: storage-data }

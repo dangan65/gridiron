@@ -2,6 +2,7 @@
 
   fmt.py week     summary of GET /projections?week=N
   fmt.py spread   one JSON object per line (50 POSTs) -> which pod served how many
+  fmt.py codes    one HTTP status per line -> tally, and whether any request failed
 """
 
 import collections
@@ -24,3 +25,9 @@ elif mode == "spread":
     counts = collections.Counter(r.get("served_by", "error") for r in rows)
     for pod, n in counts.most_common():
         print(f"    {pod:<32} {n:>3}  " + "#" * n)
+elif mode == "codes":
+    codes = [line.strip() for line in sys.stdin if line.strip()]
+    c = collections.Counter(codes)
+    print(f"  {len(codes)} requests during the rollout: "
+          + ", ".join(f"{n} x HTTP {k}" for k, n in sorted(c.items())))
+    print("  zero failed requests" if set(c) == {"201"} else "  SOME REQUESTS FAILED")

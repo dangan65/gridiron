@@ -1,0 +1,39 @@
+# Admission control for the namespace (lesson 10: placement, admission, enforcement).
+#
+# ResourceQuota caps what the whole namespace may reserve, so a bad `kubectl scale`
+# can't take the FABRIC nodes from other work. Sized from the app's measured needs:
+# steady state reserves ~0.8 CPU / ~0.6 GiB of requests, and a rolling update adds one
+# surge pod per Deployment on top.
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: gridiron-quota
+  namespace: gridiron
+spec:
+  hard:
+    requests.cpu: "2"
+    requests.memory: 1536Mi
+    limits.cpu: "4"
+    limits.memory: 3Gi
+    pods: "12"
+    persistentvolumeclaims: "2"
+    # Lesson 04: "expose exactly one external entrypoint". Enforced, not just intended.
+    services.nodeports: "1"
+    services.loadbalancers: "0"
+---
+# LimitRange fills in requests/limits for any container that forgets them. Without it a
+# quota'd namespace rejects such Pods outright, and outside a quota they'd be BestEffort,
+# the first QoS class evicted under node pressure.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: gridiron-defaults
+  namespace: gridiron
+spec:
+  limits:
+    - type: Container
+      defaultRequest: { cpu: 50m, memory: 64Mi }
+      default: { cpu: 250m, memory: 256Mi }
+      max: { cpu: "1", memory: 512Mi }
+      # Caps slack directly: a CPU limit may be at most 5x its request.
+      maxLimitRequestRatio: { cpu: "5" }

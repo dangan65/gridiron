@@ -1,5 +1,5 @@
 # gridiron-storage. Build from cloud/services (shared requirements.txt):
-#   docker build -f storage/Dockerfile -t ghcr.io/dangan65/gridiron-storage:0.1.0 .
+#   docker build -f storage/Dockerfile -t ghcr.io/dangan65/gridiron-storage:0.2.0 .
 FROM python:3.12.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
@@ -18,4 +18,4 @@ RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin app
 USER 10001
 
 EXPOSE 8080
-CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log", "--timeout-graceful-shutdown", "10"]

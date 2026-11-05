@@ -48,8 +48,8 @@ def stack(tmp_path, monkeypatch):
         transport=httpx.ASGITransport(app=inference.app), base_url="http://127.0.0.1:8001"
     )
     routes = {
-        "inference:8080": httpx.ASGITransport(app=sidecar.app),
-        "storage:8080": httpx.ASGITransport(app=storage.app),
+        "inference": httpx.ASGITransport(app=sidecar.app),
+        "storage": httpx.ASGITransport(app=storage.app),
     }
 
     class RoutedTransport(httpx.AsyncBaseTransport):

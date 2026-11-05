@@ -5,7 +5,7 @@
 #   ./local-cluster.sh delete  tear it down
 set -euo pipefail
 CLUSTER=gridiron
-TAG="${TAG:-0.1.0}"
+TAG="${TAG:-0.2.0}"
 
 if [[ "${1:-}" == "delete" ]]; then k3d cluster delete "$CLUSTER"; exit; fi
 
