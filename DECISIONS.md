@@ -1693,3 +1693,57 @@ What the workflow does and does not do:
 Projections and Probabilities tables at the user's request. `pts_if_plays` is still
 computed — `Exp pts` is built from it — and the per-player track record still grades the
 "If he plays" prediction, since that is the number being forward-tested.
+
+## D-0058 — Hosted-LLM waiver summaries cancelled before being built; credential posture audited
+
+**Date:** 2026-11-06
+
+**The AI-summary plan is cancelled.** The scope floated on 2026-10-29 — a hosted-LLM API
+summary for the top 50 waiver targets, consensus-sentiment bars, and attributed expert
+quotes gathered by scraping ESPN, other sports sites and X — would have required the
+user's own LLM-provider API key in the pipeline. The user cancelled it before any of it was
+written, and it is cancelled here so it is not rebuilt from the conversation.
+
+It was never a close call: PROJECT.md's hard rules already say **"No paid or hosted LLM
+calls in the pipeline. Rules and regex first."** A hosted summarizer on the user's key is
+exactly that. The plan contradicted a standing rule and should not have been offered.
+**No code, dependency, environment variable or workflow reference for it was ever
+created** — verified by grep across `src/`, `pyproject.toml` and `.github/`: zero hits
+for `llm-provider`, `sk-ant`, `LLM_API_KEY`. "Scrapping" it costs nothing.
+
+**What carries the load instead, keyless.** The wanted *information* is mostly already
+being collected and needs no model:
+
+- **Per-player news** — seven feeds already archived (`data/raw/news/`: ESPN NFL, ESPN
+  fantasy, CBS, PFT, Rotowire, Yahoo, ProFootballRumors). Rules and regex over headline
+  text, which is what `signals/` already does for injuries.
+- **Consensus** — `ingest/rankings.py` already pulls FantasyPros ECR
+  (`ecr`/`sd`/`best`/`worst`/`start_sit_grade`/`recommendation`). That *is* an expert
+  consensus with a real dispersion measure; it does not need synthesizing.
+- **Fuzzy text, if ever needed** — a local model through Ollama is permitted, and the
+  pipeline must keep working without it.
+
+Scraped text stays data, never instruction (standing rule), so a summarizer reading
+arbitrary sites and X would also have widened the injection surface for no measured gain.
+
+**Credential audit (2026-11-06).** The user raised this believing the repo was public.
+It is not — `dangan65/gridiron` is **private** (`visibility: PRIVATE`), and GitHub Pages
+is not enabled, so nothing is served publicly. Verified, not assumed:
+
+- **Nothing credential-shaped is in git history.** `git log --all -p` scanned across every
+  branch for `sk-ant-*`, AWS keys, `espn_s2`, `swid` and `access_token` values: zero
+  additions, ever.
+- `.secrets/*` is gitignored with a single deliberate exception, `!.secrets/README.md`,
+  which is a template carrying `<value>` placeholders only. The live
+  `.secrets/espn.json` is untracked and mode 600.
+- ESPN cookies on CI are **encrypted repository secrets**, not repo content. Only
+  non-sensitive values are plain repo variables (`GRIDIRON_ESPN_SEASON`,
+  `GRIDIRON_ESPN_TEAM_ID`), which is the right split.
+- The `board-state` branch carries no credential strings (checked directly).
+
+**One correction to the proposed mitigation.** Substituting a throwaway *league* would
+not reduce exposure: `espn_s2` and `SWID` are **account-scoped session cookies**, not
+league-scoped. They grant access to the whole ESPN account regardless of which league ID
+they are used with. The only change that would actually narrow the blast radius is a
+separate throwaway ESPN *account* invited to the league. Left as the user's call; the
+current posture is not leaking anything.
