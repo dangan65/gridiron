@@ -191,7 +191,7 @@ there.
   through Ollama is permitted for fuzzy text; the pipeline must keep working without it.
 - **Calibration is the gate.** If the p10–p90 band does not cover ~80% of outcomes, and
   reliability curves are not close to diagonal, nothing downstream means anything.
-  Measured coverage is 74-78% (`reports/calibration_summary.json`), so a p10-p90 band is
+  Measured coverage is 73.6-78.4% (`reports/calibration_summary.json`), so a p10-p90 band is
   never presented as an 80% interval. A slice ruled uncalibrated is not served at all
   (`distribution.UNPRICED`, D-0036).
 - **Leakage is the cardinal sin.** Every feature must be computable from information

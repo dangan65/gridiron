@@ -18,7 +18,7 @@ There are no posted lines and no expected value anywhere: that scope was cancell
 
 The calibration gate was re-run after the 2026-10-14 audit; its current verdict and
 measured coverage are in `reports/calibration.html` and `STATUS.md`. A p10-p90 band
-covers 74-78% of outcomes against an 80% target, so it is never presented as an 80%
+covers 73.6-78.4% of outcomes against an 80% target, so it is never presented as an 80%
 interval. TE receptions below 2.5 is not served (D-0036).
 
 ## Setup
@@ -47,13 +47,16 @@ was last refreshed and warns if the week has already been played.
 
 | Path | What it is |
 |---|---|
+| `docs/architecture.md` | **Start here** — component diagram, why it is staged this way, how it deploys |
 | `PROJECT.md` | Project contract — stack, verified data facts, hard rules |
 | `STATUS.md` | Where the build is |
 | `DECISIONS.md` | Every ruling, newest at the bottom |
 | `AUDIT.md` | The 2026-10-14 audit and what was changed in response |
 | `PLAN.md` | The original phased build plan (Phases 6-7 cancelled) |
 | `agents/`, `skills/` | Five agent definitions, five skills |
+| `.github/workflows/weekly.yml` | Scheduled board on GitHub Actions — the only non-local component |
 | `Makefile` | CLI entry points — no server, no ports, no root |
+| `LICENSE` | MIT |
 
 ## Data, cost, and accounts
 

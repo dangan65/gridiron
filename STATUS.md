@@ -3,30 +3,39 @@
 Single source of truth for where the build is. The orchestrator maintains this; agents do not
 edit it.
 
-**Last updated:** 2026-09-23
+**Last updated:** 2026-11-06
 
 ---
 
 ## Current phase
 
-**Live projection work, outside the original phase plan.** Phases 0-5 are built; the
-scope changed on 2026-09-22 and Phases 6-7 as specified are cancelled (no posted lines,
-no EV — a projections report replaces the EV board).
+**Serving a weekly board on a schedule.** Phases 0-5 are built. The scope changed on
+2026-09-22: Phase 6 (lines/de-vig/EV) is cancelled and Phase 7 was reshaped into the
+projections board, which is built and serving. Work since then has been the 2026-10-14
+audit and its remediation (`AUDIT.md`, D-0055/D-0056), the read-only fantasy league views
+(D-0051), and moving the board onto scheduled CI (D-0057).
 
-**The gate has been re-run and is current.** `reports/calibration.html` (2026-09-23
-14:40) postdates `models/manifest.json` (2026-09-22 18:02), so its verdict describes the
-models actually in use. Qualified pass over **10 walk-forward seasons (2017-2026)**:
-production wiring reproduces `Predictor.predict_over` exactly (max |diff| = 0.0), the
-degenerate-calibrator audit is clean, and every leakage check passes.
+**The gate is current relative to the models it describes.**
+`reports/calibration.html` (2026-10-16 09:20) postdates `models/manifest.json`
+(2026-10-15 15:09), so its verdict describes the models actually served. Qualified pass
+over **10 walk-forward seasons (2017-2026)**, 78,552 rows scored: production wiring
+reproduces `Predictor.predict_over` exactly (max |diff| = 0.0), calibrator agreement is
+exact, the degenerate-calibrator audit is clean, and every leakage check passes.
+`make test`: **237 passed, 2 skipped**.
 
-**Binding caveats unchanged:** TE receptions below `t=2.5` is excluded from pricing in
-code (D-0036); two-sided interval coverage is **74.4% / 75.4% / 77.5%** against an 80%
-target, so a p10-p90 band must never be presented as an 80% interval.
+**Two staleness facts, stated rather than hidden:**
 
-**Next real step is Friday.** Week-3 injury designations have not published, so every
-player reads `NoReport` and the beneficiary forward trigger (D-0043) sits idle. Current
-projections are the everyone-healthy case. Re-ingesting after the Friday report lands
-will be the first projection this system produces with its highest-value signal present.
+- The served models are **trained through 2026 week 5** (`trained_through: [2026, 5]`).
+  The season is past that now, so they are projecting weeks they were not fitted through.
+  The scheduled board never retrains (D-0057) — only `make build` does, locally.
+- `provenance.git_dirty` is **true** on the current manifest, so the served artifacts are
+  not reproducible from any single commit. A retrain from a clean tree would fix this and
+  is the one outstanding reproducibility defect.
+
+**Binding caveats.** TE receptions below `t=2.5` is not served, enforced in code
+(D-0036). Two-sided interval coverage is **73.6% / 76.0% / 78.4%** (rushing / receiving /
+receptions) against an 80% target, so a p10-p90 band must never be presented as an 80%
+interval. Quote the measured number, never the target.
 
 ---
 
@@ -41,7 +50,9 @@ will be the first projection this system produces with its highest-value signal 
 | 4 | Distributional models | **complete** | `P(X > t)` at arbitrary `t`, all three targets |
 | 5 | **Calibration gate** | **passed (qualified), current** | re-run 2026-09-23 on live-fix models; 10 seasons |
 | 6 | ~~Lines + de-vig + EV~~ | **cancelled** | user does not want posted lines or EV (2026-09-22) |
-| 7 | Weekly projection report | **reshaped, not started** | projections board, no EV — replaces the cancelled EV board |
+| 7 | Weekly projection report | **complete** | projections board (`reports/week.html`), no EV — replaced the cancelled EV board |
+| — | Read-only fantasy views | **complete** | ESPN private league + waivers, credentials never committed (D-0051) |
+| — | Scheduled board on CI | **complete** | GitHub Actions, Wed/Fri/Sun; serves validated models, never retrains (D-0057) |
 
 Phase 5 is a hard gate. Nothing downstream of it runs on an uncalibrated model.
 
@@ -189,14 +200,35 @@ null (most player-weeks genuinely have no trailing carries or red-zone touches);
 | Trained artifacts in `models/`, inference from CLI | **done** — 19 boosters + manifest |
 | `P(X > t)` at arbitrary `t`, all three targets | **done** — verified monotone by the orchestrator across 0.5→199.5 |
 | Feature importances + Tier-1 read | **done** — Tier-1 dominates |
-| Performance vs naive baseline, per season and pooled | **done** — beats it in all 9 seasons, all 3 targets |
+| Performance vs naive baseline, per season and pooled | **done** — see the two tables below; the honest read is the serve-population one |
 | Prior tests still pass | **done** — 97/97 |
+
+Measured **on the fit population** (`E[X | used]`, players with 3+ touches) — the
+flattering framing, kept for the record:
 
 | target | model MAE | baseline MAE | improvement |
 |---|---|---|---|
 | rushing_yards | 5.090 | 5.761 | 11.7% |
 | receiving_yards | 10.533 | 12.352 | 14.7% |
 | receptions | 0.824 | 0.984 | 16.2% |
+
+Measured **on the serve population** (unconditional `E[X]`, every row the board actually
+prices, n=78,552) — the number that counts, from the current
+`reports/calibration_summary.json`:
+
+| target | model MAE | baseline MAE | delta | read |
+|---|---|---|---|---|
+| rushing_yards | 5.7562 | 5.7477 | **+0.0085** | **a tie, not a win** — 0.15% of the baseline |
+| receiving_yards | 12.0588 | 12.3515 | -0.2927 | real improvement, 2.4% |
+| receptions | 0.9595 | 0.9835 | -0.0240 | real improvement, 2.4% |
+
+**Rushing yards does not beat the naive baseline on the population it is served to.**
+The fit-population table above says 11.7%; the serve-population table says zero. Both
+are correctly computed — they are different quantities on different populations, and
+quoting only the first is precisely the error D-0049 was written about (E4 scored +0.101
+on the fit population and -0.411 on the serve population). The distributional claim
+(`P(X > t)` calibration) is the deliverable and stands on its own; the point-estimate
+claim for rushing yards does not.
 
 **Phase 4 was retrained once**, after the orchestrator found in review that `p_used_given_active`'s
 missingness was a perfect encoding of the outcome (D-0027). Phase 2 was reopened and
@@ -217,11 +249,15 @@ section:**
 
 ## Phase 5 — the gate. PASSED, qualified
 
-`reports/calibration.html` (527 KB, self-contained, opens with no server), 9 walk-forward
-seasons, 112 tests passing.
+`reports/calibration.html` (self-contained, opens with no server). Originally 9
+walk-forward seasons and 112 tests; **re-run after the audit over 10 seasons
+(2017-2026), now 237 tests passing** (D-0056). The figures in this section are the
+original run — the current numbers are under "Current phase" above.
 
-**Verdict: the composed probability is honest enough to compute EV on**, for every
-target and position except TE receptions below `t=2.5`.
+**Verdict: the composed probability is honest enough to publish as a calibrated
+probability**, for every target and position except TE receptions below `t=2.5`, which is
+not served. (The original wording said "honest enough to compute EV on"; EV is cancelled
+scope as of D-0048 and the phrase is corrected here, not preserved.)
 
 | check | result |
 |---|---|
@@ -231,7 +267,7 @@ target and position except TE receptions below `t=2.5`.
 | Nullness-encodes-outcome (D-0027) | 0.29% / 0.00% |
 | Same-week correlation | max 0.530 (alarm at 0.75) |
 | Degenerate calibrators | 0 flags, after D-0034 |
-| vs. naive baseline | beats it in all 9 seasons, all 3 targets |
+| vs. naive baseline | receiving + receptions beat it; **rushing yards ties it** on the serve population (see Phase 4) |
 
 **Interval coverage — the headline weakness.** Two-sided, against an 80% target:
 rushing 73.0% [72.1, 74.0], receiving 76.6% [75.8, 77.3], receptions 77.6% [76.7, 78.4].
@@ -283,17 +319,22 @@ Core stack imports clean after the `fastapi`/`uvicorn` removal.
 
 ## Repo state
 
-- `src/gridiron/` still does not exist. First code lands in Phase 1; the hatchling wheel
-  build has nothing to package until then, so `uv sync` is not run against the project
-  package yet.
-- Raw pulls cached to `data/raw/nflverse/` (169 MB, gitignored) — 10 seasons of pbp plus
-  every other table. **Phase 1 should reuse this cache rather than re-downloading.**
-- `fastapi`/`uvicorn` removed from `pyproject.toml` (D-0002). Empty root `infra/`
-  removed.
+- `src/gridiron/` is the package: `ingest/`, `signals/`, `features/`, `models/`,
+  `backtest/`, `report/`, `fantasy/`, and the `typer` CLI. (This section previously said
+  "`src/gridiron/` still does not exist" — a Phase 0 statement left uncorrected for six
+  weeks.)
+- Raw nflverse pulls cached to `data/raw/nflverse/` (gitignored, re-pullable). On CI it
+  rides in `actions/cache` for the same reason.
+- Durable state lives on the **`board-state`** branch, not `main`: `models/`, the
+  append-only `forward_log.parquet`, `oos_predictions.parquet`, the news and rankings
+  archives, and the latest `reports/week.html`. `main`'s `.gitignore` excludes `data/`
+  and `models/` on purpose (D-0057).
+- `fastapi`/`uvicorn` removed from `pyproject.toml` (D-0002); the retired dashboard and
+  local-domain surface are in `attic/`.
 
 ---
 
-## Carried into Phase 6
+## Carried forward (Phase 6 itself is cancelled — D-0048)
 
 - `p_active` is the deliverable, and it must be **calibrated with a reliability curve**,
   not assigned. `Questionable` is the bucket that carries the information.

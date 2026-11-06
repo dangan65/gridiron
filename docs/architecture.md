@@ -1,0 +1,163 @@
+# Architecture
+
+A local CLI that builds its own NFL player-prop projections as calibrated probability
+distributions, publishes them to a static weekly board, and runs itself on a schedule in
+CI. No web server, no containers, no paid services — see `PROJECT.md` for why each of
+those is a deliberate exclusion rather than an omission.
+
+Read `STATUS.md` for which parts are built. Everything in the diagram below exists and
+runs today; the "not built" list is at the bottom.
+
+## The pipeline
+
+The composition every probability passes through, implemented once in `models/compose.py`
+and shared by training, the gate, and serving:
+
+```
+P(X > t) = p_active x [ p_used x P(X > t | used)
+                      + (1 - p_used) x P(X > t | active, not used) ]
+```
+
+
+```mermaid
+flowchart TB
+    subgraph SRC["Data sources — all free, all public"]
+        NV["nflverse<br/>(nflreadpy)<br/>pbp, player_stats, injuries,<br/>snap counts, schedules"]
+        RSS["7 RSS news feeds<br/>ESPN, CBS, PFT, Rotowire,<br/>Yahoo, PFR, ESPN fantasy"]
+        ECR["FantasyPros ECR<br/>expert consensus ranks"]
+        ESPN["ESPN fantasy API<br/>(user's own league,<br/>read-only, cookie auth)"]
+    end
+
+    subgraph ING["ingest/ — pull and land"]
+        NVP["nflverse.py"]
+        NWS["news.py<br/>+ suspicious-content log"]
+        RNK["rankings.py"]
+        WH["warehouse.py<br/>Parquet → DuckDB views"]
+    end
+
+    DB[("data/gridiron.duckdb<br/>single-file warehouse")]
+
+    subgraph SIG["signals/ — typed rows, confidence-scored"]
+        AV["availability.py<br/>report_status → P(active)"]
+        US["usage.py"]
+        BEN["beneficiary.py<br/>carries / targets / red-zone,<br/>never collapsed"]
+        RC["role_change.py"]
+    end
+
+    subgraph FEA["features/ — as-of-kickoff only"]
+        OPP["opportunity.py<br/>trailing windows, shares"]
+        ENV["environment.py<br/>spread, total, implied total, roof"]
+        FAV["availability.py"]
+    end
+
+    subgraph MOD["models/ — two stages, one composition"]
+        S1["stage1.py<br/>p_active, p_used_given_active"]
+        QN["quantile.py<br/>LightGBM 9-point grid<br/>(yards)"]
+        RX["receptions.py<br/>negative binomial<br/>(overdispersion 1.245)"]
+        CMP["compose.py<br/>the three-term composition<br/>(formula above)"]
+        CAL["calibrate.py<br/>isotonic / Platt, per position group"]
+    end
+
+    GATE{{"backtest/ — THE GATE<br/>walk-forward 10 seasons<br/>reliability curves, coverage,<br/>leakage checks"}}
+
+    subgraph OUT["report/ + fantasy/"]
+        WK["week.py → reports/week.html"]
+        PP["player_panel.py<br/>per-player track record, SHAP"]
+        FL["forward_log.py<br/>append-only pre-kickoff log"]
+        FAN["fantasy/<br/>roster, waivers, start-sit<br/>(read-only)"]
+    end
+
+    NV --> NVP --> WH
+    RSS --> NWS --> WH
+    ECR --> RNK --> WH
+    NVP --> DB
+    WH --> DB
+    DB --> SIG
+    SIG --> FEA
+    DB --> FEA
+    FEA --> MOD
+    S1 --> CMP
+    QN --> CMP
+    RX --> CMP
+    CMP --> CAL
+    CAL --> GATE
+    GATE -->|"PASS → serve"| OUT
+    GATE -->|"FAIL → UNPRICED,<br/>slice not served"| OUT
+    ESPN --> FAN
+    CAL --> OUT
+```
+
+### Why it is staged this way
+
+Each split follows from a measured property of the data, not from taste:
+
+| Boundary | The measurement that forces it |
+|---|---|
+| Availability split out of the yardage model | 22.7% of WR/TE player-weeks are *exactly* 0 receiving yards. That is a point spike, not a tail — collapsing it into a continuous model puts a wrong price on every under. |
+| A third "active but not used" term | Without it, an active player with <3 touches gets probability 0 of clearing a low line. 16% of TE weeks go over 1.5 receptions (D-0053). |
+| Negative binomial for receptions | Among players with 3+ targets, variance/mean = 1.245. Poisson understates the tails. |
+| A 9-point quantile grid, not 3 quantiles | A line can be posted at any threshold. Pricing 45.5 from p10/p50/p90 interpolates exactly where the claim lives. |
+| The gate sits *between* the models and the board | If `P(X>t)` is not calibrated, nothing downstream means anything. A slice ruled uncalibrated is not served at all (`distribution.UNPRICED`). |
+
+### The two rules the whole design serves
+
+1. **Leakage is the cardinal sin.** Every feature must be computable before kickoff of
+   the game it predicts — *including whether a row exists or is zero* (D-0027, D-0052).
+   `tests/test_leakage_invariance.py` poisons a week's post-game tables and asserts the
+   features do not move.
+2. **The row skeleton comes from the schedule, not from results** (D-0039). Built on
+   post-game tables, an upcoming week has no rows at all, and the model silently
+   projects near-zero for everyone. This defect is invisible in a backtest.
+
+## Deployment — scheduled CI
+
+The only non-local component. `.github/workflows/weekly.yml`:
+
+```mermaid
+flowchart LR
+    CRON["schedule:<br/>cron 0 13 * * 0,3,5<br/>(Wed / Fri / Sun)"] --> JOB
+    WD["workflow_dispatch<br/>(manual, write access only)"] --> JOB
+
+    subgraph JOB["ubuntu-latest runner, 60-min timeout"]
+        CO["checkout main"] --> ST["checkout board-state<br/>→ restore models + state"]
+        ST --> CACHE["actions/cache restore<br/>nflverse raw (~350 MB)"]
+        CACHE --> RUN["uv run gridiron weekly<br/>ingest → signals → features → board"]
+    end
+
+    SEC[["repository secrets<br/>GRIDIRON_ESPN_ESPN_S2<br/>GRIDIRON_ESPN_SWID<br/>GRIDIRON_ESPN_LEAGUE_ID"]] -.->|"env, build step only"| RUN
+    VAR[["repo variables<br/>SEASON, TEAM_ID<br/>(non-sensitive)"]] -.-> RUN
+
+    RUN --> ART["upload-artifact<br/>week.html, 30 days"]
+    RUN --> PUSH["commit + push<br/>board-state branch"]
+    RUN --> CSAVE["actions/cache save"]
+    PUSH --> PERSIST[("board-state:<br/>models/, forward_log,<br/>news + rankings archives,<br/>reports/week.html")]
+```
+
+Design decisions worth defending:
+
+- **It never retrains.** It serves the models committed on `board-state`, which the gate
+  has already checked. Retraining and the gate stay local (`make build`), so the served
+  calibrators are always the ones `make calibrate` verified. A scheduled job that both
+  retrains and publishes could ship an uncalibrated model unattended.
+- **State lives on a branch, not in object storage.** `forward_log.parquet` is
+  append-only and not rebuildable — it is the forward test. A branch gives it versioning
+  and history for free, with no bucket, no IAM, and no bill. `main`'s `.gitignore`
+  excludes `data/` and `models/` on purpose, so the two never collide.
+- **Raw data rides in `actions/cache`, not the branch.** It is re-pullable, so a cache
+  miss costs a slower run rather than lost data.
+- **Credentials are repository secrets**, reaching only the build step as environment
+  variables. No workflow trigger is reachable from a fork (`schedule` and
+  `workflow_dispatch` only), so a pull request cannot read them. A missing secret makes
+  the league "unavailable" on the board — never a crash, never a silent empty.
+- **`concurrency` with `cancel-in-progress: false`**, because two runs appending to the
+  forward log concurrently would corrupt it.
+
+## What is not built
+
+- Posted prop lines, de-vig, expected value — **cancelled** 2026-09-22 (D-0048), not
+  pending. This is a projection engine, not a betting tool.
+- CBS fantasy adapter exists but CBS's API is deprecated; every failure says so.
+- Sleeper: permitted by the rules, no adapter written.
+- A retrain from a clean tree. The current manifest records
+  `provenance.git_dirty: true`, so the served artifacts are not reproducible from a
+  single commit. This is the one open reproducibility defect (`STATUS.md`).
