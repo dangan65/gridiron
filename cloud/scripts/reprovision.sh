@@ -10,6 +10,7 @@ set -uo pipefail
 ENVIRONMENT="${1:-local}"
 CLOUD="$(cd "$(dirname "$0")/.." && pwd)"
 URL="${GRIDIRON_URL:-http://localhost:30080}"
+[[ -s "$CLOUD/.api-key" ]] || { echo "cloud/.api-key is missing. Run scripts/deploy.sh first: it creates the key, or restores it from the cluster's Secret."; exit 1; }
 KEY="$(tr -d '\n' < "$CLOUD/.api-key")"
 count() { curl -s "$URL/projections?week=8" -H "X-API-Key: $KEY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])' 2>/dev/null || echo "?"; }
 

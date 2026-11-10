@@ -2,8 +2,9 @@
 
 A local CLI that builds its own NFL player-prop projections as calibrated probability
 distributions, publishes them to a static weekly board, and runs itself on a schedule in
-CI. No web server, no containers, no paid services — see `PROJECT.md` for why each of
-those is a deliberate exclusion rather than an omission.
+CI. The pipeline has no web server, no containers and no paid services — see `PROJECT.md` for
+why each of those is a deliberate exclusion rather than an omission. `cloud/` is the
+recorded exception (D-0058, D-0059).
 
 Read `STATUS.md` for which parts are built. Everything in the diagram below exists and
 runs today; the "not built" list is at the bottom.

@@ -37,12 +37,30 @@ case "$HOLDER" in
     kubectl -n default delete deployment nginx-demo --ignore-not-found ;;
   *) echo "NodePort 30080 is already used by $HOLDER. Free it, then rerun."; exit 1 ;;
 esac
-kubectl apply --dry-run=server -f "$K8S/bootstrap/" >/dev/null
+# A server-side dry run does not persist the Namespace, so on a fresh cluster the quota,
+# limit range and RBAC in the same directory are rejected with "namespaces gridiron not
+# found". Validate the whole directory only once the namespace exists; before that,
+# validate the namespace alone and let the real apply below check the rest.
+if kubectl get namespace gridiron >/dev/null 2>&1; then
+  kubectl apply --dry-run=server -f "$K8S/bootstrap/" >/dev/null
+else
+  kubectl apply --dry-run=server -f "$K8S/bootstrap/00-namespace.yaml" >/dev/null
+fi
 
 echo "==> bootstrap"
 kubectl apply -f "$K8S/bootstrap/"
 
-if ! kubectl -n gridiron get secret gridiron-api-key >/dev/null 2>&1; then
+if kubectl -n gridiron get secret gridiron-api-key >/dev/null 2>&1; then
+  # The Secret outlives the key file: a fresh clone, or re-running fabric-upload.py
+  # (which replaces this directory), leaves the cluster holding a key that demo.sh and
+  # reprovision.sh can no longer read. Write the file back from the Secret.
+  if [[ ! -s "$KEY_FILE" ]]; then
+    (umask 077; kubectl -n gridiron get secret gridiron-api-key -o jsonpath='{.data.API_KEY}' \
+      | base64 -d > "$KEY_FILE")
+    chmod 600 "$KEY_FILE"
+    echo "cloud/.api-key restored from secret/gridiron-api-key (not shown)"
+  fi
+else
   if [[ -n "${GRIDIRON_API_KEY:-}" ]]; then
     printf '%s' "$GRIDIRON_API_KEY" > "$KEY_FILE"
   elif [[ ! -s "$KEY_FILE" ]]; then

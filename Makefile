@@ -75,7 +75,7 @@ prune-cache-yes:
 	uv run python -m gridiron.prune_cache --yes
 
 # --- cloud deployment (CSC478) -------------------------------------------------
-# Separate from the CLI above: three FastAPI services on Kubernetes. See cloud/README.md.
+# Separate from the CLI above: three FastAPI services plus a metrics sidecar (four images) on Kubernetes. See cloud/README.md.
 .PHONY: cloud-test cloud-lint cloud-images cloud-cluster cloud-deploy cloud-demo cloud-down cloud-csv \
         cloud-reprovision cloud-troubleshoot cloud-fabric-bundle
 # ENV=local (k3d, local-path PVC) or ENV=fabric (RKE2 slice, NFS PV on 192.168.1.1:/opt/data)
@@ -96,7 +96,14 @@ cloud-cluster:
 
 cloud-lint:
 	uvx --quiet yamllint==1.37.1 -c cloud/.yamllint.yaml cloud/k8s
-	kubectl apply --dry-run=server -f cloud/k8s/bootstrap/ >/dev/null && echo "bootstrap: server dry-run OK"
+	@# Before the first deploy the namespace does not exist, and a server-side dry run of
+	@# the objects inside it is rejected. Validate the namespace alone in that case.
+	@if kubectl get namespace gridiron >/dev/null 2>&1; then \
+	  kubectl apply --dry-run=server -f cloud/k8s/bootstrap/ >/dev/null && echo "bootstrap: server dry-run OK"; \
+	else \
+	  kubectl apply --dry-run=server -f cloud/k8s/bootstrap/00-namespace.yaml >/dev/null \
+	    && echo "namespace: server dry-run OK (quota and RBAC are validated once the namespace exists)"; \
+	fi
 
 cloud-deploy:
 	cloud/scripts/deploy.sh $(ENV)

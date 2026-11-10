@@ -1,5 +1,11 @@
 # Gridiron — Audit
 
+**Remediation status.** This document is the audit as found on 2026-10-14 and is kept
+unedited as the record. The remediation is recorded in D-0055 in `DECISIONS.md`, and
+the gate re-run that followed it in D-0056; the current verdict, a
+qualified pass over 10 walk-forward seasons, is in `STATUS.md` and
+`reports/calibration.html` (dated 2026-10-16).
+
 **Date:** 2026-10-14 · **Scope:** repo at `8bec934` (2026-10-08) plus `data/`, `models/`, `reports/` as found.
 **Method:** Orientation by the orchestrator, then six workstreams (A–F) run as agents. All code execution ran in an isolated
 copy of the repo under the session scratchpad, apart from one `make test` run described in O1. Every blocker and

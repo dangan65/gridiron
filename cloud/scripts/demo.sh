@@ -9,8 +9,12 @@
 set -uo pipefail
 CLOUD="$(cd "$(dirname "$0")/.." && pwd)"
 URL="${GRIDIRON_URL:-http://localhost:30080}"
-KEY="$(tr -d '\n' < "$CLOUD/.api-key")"
 NS=gridiron
+# Without the key every step would print 401s and the run would still exit 0.
+[[ -s "$CLOUD/.api-key" ]] || { echo "cloud/.api-key is missing. Run scripts/deploy.sh first: it creates the key, or restores it from the cluster's Secret."; exit 1; }
+KEY="$(tr -d '\n' < "$CLOUD/.api-key")"
+code="$(curl -s -o /dev/null -w '%{http_code}' "$URL/projections?week=8" -H "X-API-Key: $KEY")"
+[[ "$code" == 200 ]] || { echo "preflight: GET $URL/projections?week=8 returned HTTP $code, expected 200. Is the app deployed, and does cloud/.api-key match the cluster's Secret?"; exit 1; }
 CHASE=00-0036900        # Ja'Marr Chase
 BROWN=00-0038597        # Chase Brown
 
@@ -30,6 +34,12 @@ api() {  # api METHOD PATH [JSON]  -> prints body + status, hides the key
 }
 # POST /projections and print only the status code. Extra args go to curl.
 post_code() { curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/projections" -H 'Content-Type: application/json' "$@"; }
+# First pod of a tier that is not being deleted. After a rollout or a pod delete the old
+# pod stays listed as Terminating for up to a minute, and exec into it fails.
+pod_of() {
+  kubectl -n $NS get pod -l app.kubernetes.io/name="$1" \
+    -o go-template='{{range .items}}{{if not .metadata.deletionTimestamp}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' | head -n 1
+}
 
 step1() {
   bold "1. Happy path: valid player, week, and key -> 201 + projection"
@@ -81,7 +91,7 @@ step5() {
 step6() {
   bold "6. Self-healing: delete an inference pod, Kubernetes recreates it"
   local victim
-  victim=$(kubectl -n $NS get pods -l app.kubernetes.io/name=inference -o jsonpath='{.items[0].metadata.name}')
+  victim=$(pod_of inference)
   show "kubectl -n $NS get pods -l app.kubernetes.io/name=inference"
   kubectl -n $NS get pods -l app.kubernetes.io/name=inference
   show "kubectl -n $NS delete pod $victim --wait=false"
@@ -110,7 +120,7 @@ step7() {
   show "curl $URL/projections/1   (after, served by a brand-new pod)"
   after=$(curl -s "$URL/projections/1" -H "X-API-Key: $KEY")
   echo "  $after"
-  [[ "$before" == "$after" ]] && echo "  SAME RECORD: the data lived on the PersistentVolume, not in the pod." \
+  [[ "$before" == *'"id"'* && "$before" == "$after" ]] && echo "  SAME RECORD: the data lived on the PersistentVolume, not in the pod." \
                               || echo "  MISMATCH: persistence check failed"
 }
 
@@ -123,7 +133,6 @@ try:
 except Exception as e:
     print('BLOCKED', type(e).__name__)" "$3"
 }
-pod_of() { kubectl -n $NS get pod -l app.kubernetes.io/name="$1" -o jsonpath='{.items[0].metadata.name}'; }
 
 step8() {
   bold "8. Resource observation -> control (lessons 09-10)"

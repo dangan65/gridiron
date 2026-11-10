@@ -79,8 +79,8 @@ Agents are cheap; orchestrator context is expensive. Push work down.
 Those were removed when the project narrowed to a CLI; the retired files are in `attic/`.
 
 **`cloud/` is a deliberate, recorded exception (D-0058, D-0059).** The CSC478/581 Cloud
-Engineering deliverable requires a Kubernetes deployment, so `cloud/` holds four
-containerised FastAPI services, their manifests, and the scripts that deploy them. Read
+Engineering deliverable requires a Kubernetes deployment, so `cloud/` holds three
+containerised FastAPI services plus a metrics sidecar (four images), their manifests, and the scripts that deploy them. Read
 the exception precisely:
 
 - It applies to `cloud/` only. Nothing under `src/gridiron/` grows a server, a container
@@ -114,7 +114,7 @@ Every row below was confirmed against a live pull on 2026-09-17, not remembered.
 | Depth charts | `load_depth_charts()` | **Unusable as history.** 62.5% of rows are an untagged live tracker feed; the season-tagged portion **ends at 2024** — zero 2025 rows. Excluded from the model, see D-0004 |
 | Game lines + prices | `load_schedules()` | `spread_line` and `total_line` **0.0% null 2016–2025**. Moneylines and spread/total odds are null for one 2017 game (`2017_04_CHI_GB`) — immaterial, environment features use spread and total only |
 | Historical weather | `load_pbp()` | **Genuine outdoor wind gaps vary sharply by season: 46.0% in 2022 and 20.6% in 2023, against ~1–5% elsewhere.** 2024 is the good case (5 gaps in 187 outdoor games), not the typical one. Never impute; carry `wind_is_missing` — see D-0007 |
-| Posted prop lines | **Manual paste-and-parse** | No free source exists, current or historical. See below. |
+| Posted prop lines | ~~Manual paste-and-parse~~ | **Cancelled scope (D-0048); not ingested.** No free source exists, current or historical. |
 
 ### Claims from the original scaffold that turned out to be false
 
@@ -187,6 +187,8 @@ there.
 - **No paid data vendors, no quota'd free tiers, no hosted services.** No SportsData.io,
   no odds API, no tracking or hosting subscription. The pipeline runs on free, public,
   local data and nothing is billed.
+  Two recorded exceptions, neither billed: GitHub Actions runs the scheduled board
+  (D-0057), and `cloud/` is the course's Kubernetes layer (D-0058).
   *(Clarified 2026-10-08 — the earlier wording was "no API keys, no accounts, no
   signups", which read as a ban on the user's own logins too and caused a fantasy-league
   integration to be refused unnecessarily. See D-0051.)*
@@ -204,7 +206,8 @@ there.
   through Ollama is permitted for fuzzy text; the pipeline must keep working without it.
 - **Calibration is the gate.** If the p10–p90 band does not cover ~80% of outcomes, and
   reliability curves are not close to diagonal, nothing downstream means anything.
-  Measured coverage is 73.6-78.4% (`reports/calibration_summary.json`), so a p10-p90 band is
+  Measured coverage is 73.6% [72.6, 74.5] rushing, 76.0% [75.2, 76.7] receiving and
+  78.4% [77.5, 79.2] receptions (95% CI, `reports/calibration_summary.json`), so a p10-p90 band is
   never presented as an 80% interval. A slice ruled uncalibrated is not served at all
   (`distribution.UNPRICED`, D-0036).
 - **Leakage is the cardinal sin.** Every feature must be computable from information
@@ -224,6 +227,10 @@ there.
   write to a scratch copy and fails the run if `data/`, `models/` or `reports/` change.
 
 ## Statistical honesty
+
+*The break-even and sample-size figures below date from the cancelled lines scope
+(D-0048) and are kept as history. The three binding consequences at the end still apply
+to every calibration number this project reports.*
 
 The break-even win rate against a typical retail two-way market at -110/-110 is
 **52.4%** (the median hold in nflverse's own game-market prices is 2.66%, implying

@@ -2,7 +2,7 @@
 
 The cloud deployment of Gridiron from Project Deliverable 1: send a player and a week,
 get back projected receptions, receiving yards, rushing yards and touchdowns. Three
-FastAPI services run as Kubernetes Deployments, on the FABRIC RKE2 cluster built by the
+FastAPI services plus a metrics sidecar (four images) run as Kubernetes Deployments, on the FABRIC RKE2 cluster built by the
 course template (`ngo-classes/fabric`). The same manifests run on a local k3d cluster.
 
 ```
@@ -35,6 +35,9 @@ The API-key Secret is created by `deploy.sh` and never written to a manifest.
 
 ## Run it
 
+Prerequisites: Docker, k3d, kubectl and uv. `make cloud-lint` needs a running cluster, so
+run it after `make cloud-cluster`.
+
 ```bash
 make cloud-test                  # 12 tests: the services wired together in one process
 make cloud-images                # 4 images, ghcr.io/dangan65/gridiron-*:0.2.0
@@ -52,6 +55,9 @@ make cloud-down                  # delete the local cluster
 ## Demo (`scripts/demo.sh N` runs one step; `PAUSE=1` waits between steps)
 
 All ten were last run against the local cluster on 2026-11-10.
+
+After `make cloud-reprovision` on the local cluster the saved projections are gone
+(local-path reclaim policy is Delete), so run demo step 1 again before steps 4 and 7.
 
 | # | What it shows | Result |
 |---|---|---|

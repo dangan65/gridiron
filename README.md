@@ -18,10 +18,13 @@ There are no posted lines and no expected value anywhere: that scope was cancell
 
 The calibration gate was re-run after the 2026-10-14 audit; its current verdict and
 measured coverage are in `reports/calibration.html` and `STATUS.md`. A p10-p90 band
-covers 73.6-78.4% of outcomes against an 80% target, so it is never presented as an 80%
+covers 73.6-78.4% of outcomes (rushing 73.6% [72.6, 74.5], receiving 76.0% [75.2, 76.7], receptions 78.4% [77.5, 79.2]; 95% CI) against an 80% target, so it is never presented as an 80%
 interval. TE receptions below 2.5 is not served (D-0036).
 
 ## Setup
+
+Prerequisite: [`uv`](https://docs.astral.sh/uv/). On Apple Silicon, `brew install libomp`
+as below.
 
 ```bash
 brew install libomp     # LightGBM on Apple Silicon needs OpenMP and doesn't bundle it
@@ -30,6 +33,9 @@ make check              # verifies deps actually import
 ```
 
 From a cold clone: `make build` (ingest-history → signals → features → train → calibrate).
+It needs network access for the nflverse pull. Trained models are not committed, so
+`make weekly` only works after `make build`. `reports/calibration.html` and
+`reports/week.html` are committed and can be opened without building.
 
 ## Every week
 
@@ -54,7 +60,7 @@ was last refreshed and warns if the week has already been played.
 | `AUDIT.md` | The 2026-10-14 audit and what was changed in response |
 | `PLAN.md` | The original phased build plan (Phases 6-7 cancelled) |
 | `agents/`, `skills/` | Five agent definitions, five skills |
-| `cloud/` | **CSC478 Kubernetes layer** (D-0058/59) — four services, manifests, scripts. Serves a baseline model, *not* the calibrated pipeline |
+| `cloud/` | **CSC478 Kubernetes layer** (D-0058/59) — three FastAPI services plus a metrics sidecar (four images), manifests, scripts. Serves a baseline model, *not* the calibrated pipeline |
 | `.github/workflows/weekly.yml` | Scheduled board on GitHub Actions |
 | `Makefile` | CLI entry points — no server, no ports, no root |
 | `LICENSE` | MIT |
@@ -70,7 +76,10 @@ Every dependency is free and open source. Every data source is free and public:
 | Expert consensus rankings (display only) | nflverse / FantasyPros via `nflreadpy` |
 | Your own fantasy roster (optional) | ESPN or CBS, with **your own login** in `.secrets/` (D-0051) |
 
-No paid vendors, no quota'd tiers, no hosted services. Fantasy credentials are yours,
+No paid vendors, no quota'd tiers, no hosted services. Two recorded exceptions: GitHub
+Actions runs the scheduled board (D-0057), and the `cloud/` course layer uses ghcr.io
+image tags (D-0058); `cloud/scripts/images.sh` builds locally and pushes only when given
+the explicit `push` argument. Fantasy credentials are yours,
 never committed, never logged; see `.secrets/README.md`. Fuzzy text parsing may use a
 local model through Ollama; the pipeline works without it.
 

@@ -3,7 +3,7 @@
 Single source of truth for where the build is. The orchestrator maintains this; agents do not
 edit it.
 
-**Last updated:** 2026-11-06
+**Last updated:** 2026-11-10
 
 ---
 
@@ -33,7 +33,7 @@ exact, the degenerate-calibrator audit is clean, and every leakage check passes.
   is the one outstanding reproducibility defect.
 
 **Binding caveats.** TE receptions below `t=2.5` is not served, enforced in code
-(D-0036). Two-sided interval coverage is **73.6% / 76.0% / 78.4%** (rushing / receiving /
+(D-0036). Two-sided interval coverage is **73.6% [72.6, 74.5] / 76.0% [75.2, 76.7] / 78.4% [77.5, 79.2]** (95% CI; rushing / receiving /
 receptions) against an 80% target, so a p10-p90 band must never be presented as an 80%
 interval. Quote the measured number, never the target.
 
@@ -48,11 +48,12 @@ interval. Quote the measured number, never the target.
 | 2 | Availability model | **complete** | calibrated `P(active)` + reliability curve |
 | 3 | Features | **complete** | every column passes the as-of-kickoff test |
 | 4 | Distributional models | **complete** | `P(X > t)` at arbitrary `t`, all three targets |
-| 5 | **Calibration gate** | **passed (qualified), current** | re-run 2026-09-23 on live-fix models; 10 seasons |
+| 5 | **Calibration gate** | **passed (qualified), current** | re-run after the audit remediation (D-0056), report dated 2026-10-16; 10 seasons |
 | 6 | ~~Lines + de-vig + EV~~ | **cancelled** | user does not want posted lines or EV (2026-09-22) |
 | 7 | Weekly projection report | **complete** | projections board (`reports/week.html`), no EV — replaced the cancelled EV board |
 | — | Read-only fantasy views | **complete** | ESPN private league + waivers, credentials never committed (D-0051) |
 | — | Scheduled board on CI | **complete** | GitHub Actions, Wed/Fri/Sun; serves validated models, never retrains (D-0057) |
+| — | CSC478 cloud layer (`cloud/`) | **built, verified on local k3d; not yet run on FABRIC** | three services plus a metrics sidecar on Kubernetes; serves an uncalibrated baseline, not these models (D-0058, D-0059, D-0061, D-0062) |
 
 Phase 5 is a hard gate. Nothing downstream of it runs on an uncalibrated model.
 

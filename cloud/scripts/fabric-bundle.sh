@@ -30,8 +30,11 @@ for s in "${SERVICES[@]}"; do
 done
 
 # One tarball of the four image tarballs; fabric-import-images.sh unpacks and imports it.
-tar -C "$DIST/images" -cf "$DIST/gridiron-images-amd64.tar" .
+# COPYFILE_DISABLE + --no-xattrs: macOS tar otherwise writes Apple extended attributes
+# that GNU tar on the nodes reports as "Ignoring unknown extended header keyword".
+export COPYFILE_DISABLE=1
+tar -C "$DIST/images" --no-xattrs -cf "$DIST/gridiron-images-amd64.tar" .
 rm -rf "$DIST/images"
-tar -C "$CLOUD" -czf "$DIST/gridiron-deploy.tar.gz" k8s scripts .yamllint.yaml
+tar -C "$CLOUD" --no-xattrs --exclude '__pycache__' -czf "$DIST/gridiron-deploy.tar.gz" k8s scripts .yamllint.yaml
 cp "$CLOUD/scripts/fabric-import-images.sh" "$CLOUD/scripts/fabric-upload.py" "$DIST/"
 ls -lh "$DIST"

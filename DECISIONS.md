@@ -1828,3 +1828,38 @@ this repo had already made.
 
 Still true: nothing has run on FABRIC, and the FABRIC steps in `cloud/README.md` are
 untested there.
+
+## D-0062 — Submission readiness pass: a fresh-cluster deploy bug, and what was ruled
+
+**Date:** 2026-11-10 · **Type:** audit and remediation, extends D-0061
+
+Four report-only reviews (cloud layer, a live local run, docs against sources, repo
+hygiene) were run before submission. Rulings:
+
+- **`deploy.sh` could not deploy to a fresh cluster.** It ran a server-side dry run of
+  `k8s/bootstrap/` before the namespace existed; the API server rejects the quota, limit
+  range and RBAC with "namespaces gridiron not found", and `set -e` exits. Added in
+  `6bba163`, two hours after the local namespace was created, so no run since had
+  exercised the path, including the D-0061 audit. This would have been the first failure
+  on FABRIC. Fixed: validate the namespace alone until it exists. `make cloud-lint` had
+  the same pattern and the same fix. Verified by deploying to a new, empty k3d cluster.
+- **The API key file could go missing while the Secret survived** (fresh clone against a
+  running cluster, or re-running `fabric-upload.py`, which replaces the directory).
+  `demo.sh` then ran all ten steps on an empty key, printed 401s, reported "SAME RECORD"
+  for two identical error bodies, and exited 0. Fixed: `deploy.sh` restores the file
+  from the Secret; `demo.sh` and `reprovision.sh` stop if the key is missing, and the
+  demo checks one authenticated request before starting.
+- **Demo steps 6 and 10 could pick a Terminating pod** after step 9's rollout and fail
+  with exit 137. Fixed: pod selection skips pods with a deletion timestamp.
+- **Docs.** `AUDIT.md` read as an open blocker with no pointer to its remediation;
+  `STATUS.md` did not mention the cloud layer; coverage was quoted without its
+  confidence intervals in three places; "three" and "four" services were both in use
+  (three services plus a sidecar, four images). All corrected.
+- **Overruled:** the recommendation to reword D-0061's mention of the demo run-sheet.
+  It already says the run-sheet is kept outside the repo, and decision entries are not
+  rewritten after the fact.
+- **Not changed, stated:** `docs/midpoint-demo.md` is deleted at HEAD but remains in the
+  pushed history. Removing it needs a history rewrite and a force push, which is the
+  user's call.
+
+Still true: nothing has run on FABRIC. The fresh-cluster path is now tested on k3d only.
