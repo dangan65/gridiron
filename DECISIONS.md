@@ -1822,7 +1822,7 @@ this repo had already made.
   repo, `~/fabric`) now pins `v1.36.6+rke2r1`. The 2026-10-27 agent failure is not
   diagnosed.
 - **The run-sheet described a vision change the grader never saw** (the sportsbook scope
-  of D-0048, which predates Deliverable 1). Sections 1-2 of `docs/midpoint-demo.md` now
+  of D-0048, which predates Deliverable 1). Sections 1-2 of the demo run-sheet (kept outside the repo) now
   compare against the report itself and present its diagram first.
 - Docs said NetworkPolicy allows two paths; it allows three.
 
