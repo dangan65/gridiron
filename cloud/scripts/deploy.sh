@@ -14,8 +14,29 @@ KEY_FILE="$CLOUD/.api-key"
 [[ -d "$K8S/storage/$ENVIRONMENT" ]] || { echo "unknown environment: $ENVIRONMENT (local|fabric)"; exit 1; }
 
 echo "==> validate (lesson 06: lint, then let the API server check it, then apply)"
-if command -v yamllint >/dev/null; then LINT=(yamllint); else LINT=(uvx --quiet yamllint==1.37.1); fi
-"${LINT[@]}" -c "$CLOUD/.yamllint.yaml" "$K8S"
+if command -v yamllint >/dev/null; then
+  yamllint -c "$CLOUD/.yamllint.yaml" "$K8S"
+elif command -v uvx >/dev/null; then
+  uvx --quiet yamllint==1.37.1 -c "$CLOUD/.yamllint.yaml" "$K8S"
+else
+  # A FABRIC node has neither. The server-side dry run below still validates every object.
+  echo "    yamllint not installed here: skipping lint (sudo apt install -y yamllint to enable)"
+fi
+
+# The app needs NodePort 30080. The course template's RKE2 playbook leaves its smoke-test
+# Service, default/nginx-demo, on that port, and the API server refuses a second claim
+# ("provided port is already allocated"). That one known leftover is removed, as the
+# lesson-05 cleanup does by hand. Anything else on the port is not ours to delete: stop.
+HOLDER="$(kubectl get svc -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{" "}{.spec.ports[*].nodePort}{"\n"}{end}' \
+  | awk '{for (i = 2; i <= NF; i++) if ($i == "30080") print $1}')"
+case "$HOLDER" in
+  ""|gridiron/preprocess) ;;
+  default/nginx-demo)
+    echo "==> NodePort 30080 is held by the template's default/nginx-demo: removing it"
+    kubectl -n default delete service nginx-demo
+    kubectl -n default delete deployment nginx-demo --ignore-not-found ;;
+  *) echo "NodePort 30080 is already used by $HOLDER. Free it, then rerun."; exit 1 ;;
+esac
 kubectl apply --dry-run=server -f "$K8S/bootstrap/" >/dev/null
 
 echo "==> bootstrap"

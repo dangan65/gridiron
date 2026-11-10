@@ -77,7 +77,7 @@ prune-cache-yes:
 # --- cloud deployment (CSC478) -------------------------------------------------
 # Separate from the CLI above: three FastAPI services on Kubernetes. See cloud/README.md.
 .PHONY: cloud-test cloud-lint cloud-images cloud-cluster cloud-deploy cloud-demo cloud-down cloud-csv \
-        cloud-reprovision cloud-troubleshoot
+        cloud-reprovision cloud-troubleshoot cloud-fabric-bundle
 # ENV=local (k3d, local-path PVC) or ENV=fabric (RKE2 slice, NFS PV on 192.168.1.1:/opt/data)
 ENV ?= local
 
@@ -100,6 +100,10 @@ cloud-lint:
 
 cloud-deploy:
 	cloud/scripts/deploy.sh $(ENV)
+
+# Cross-build the images for linux/amd64 and pack them with the manifests into cloud/dist/.
+cloud-fabric-bundle:
+	cloud/scripts/fabric-bundle.sh
 
 cloud-reprovision:
 	cloud/scripts/reprovision.sh $(ENV)

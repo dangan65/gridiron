@@ -51,7 +51,7 @@ make cloud-down                  # delete the local cluster
 
 ## Demo (`scripts/demo.sh N` runs one step; `PAUSE=1` waits between steps)
 
-All ten were run against the local cluster on 2026-11-05.
+All ten were last run against the local cluster on 2026-11-10.
 
 | # | What it shows | Result |
 |---|---|---|
@@ -62,8 +62,8 @@ All ten were run against the local cluster on 2026-11-05.
 | 5 | 50 requests | 50/50, spread 20/17/13 over 3 pods; each sidecar's count matches |
 | 6 | Delete an inference pod | recreated; a request during replacement still gets 201 |
 | 7 | Delete the storage pod | the new pod returns the identical record |
-| 8 | `kubectl top`, QoS classes, quota usage | Guaranteed / Burstable as designed; quota 725m of 2 CPU requested |
-| 9 | Rolling restart under load | 786 requests during the rollout, 0 failed |
+| 8 | `kubectl top`, QoS classes, quota usage | Guaranteed / Burstable as designed; quota 1,070m of 2 CPU requested at rest |
+| 9 | Rolling restart under load | 0 failed in 4 consecutive runs (360, 405, 376, 420 requests), after the startup-probe fix below |
 | 10 | PSS, RBAC, NetworkPolicy | privileged pod rejected; can-i answers as designed; 2 paths allowed, 3 blocked |
 
 ## Lecture concepts and where they are used
@@ -92,14 +92,19 @@ All ten were run against the local cluster on 2026-11-05.
   Readiness now comes from the sidecar, whose `/healthz` is forwarded to the app and so
   checks both containers. Liveness moved to every 30 s with a 5 s timeout. Idle CPU fell
   from 60-77m to 4-16m per inference app container.
-- **Unexplained restarts, most likely the default 1 s probe timeout.** An inference pod
-  from the first deployment showed 2 restarts around the time of a 300-request burst. An
-  exec probe that starts Python can take over 1 s on a busy CPU, and the kubelet counts
-  that as a failure. The events had expired before this was investigated, so the cause
-  is inferred, not confirmed. The new probe allows 5 s, and no restarts have been seen
-  since, including during the 786-request rollout.
-- **Sizing:** preprocess ~45Mi / 140m peak, storage ~34Mi / 50m, inference app ~40Mi /
-  100m, sidecar ~36Mi / 15m. Requests sit just above steady state and limits above peak.
+- **Limits sized from steady state were too small for startup.** On 2026-11-10 the
+  rollout test that had passed once (786 requests, 0 failed) failed 46 of 544. Events
+  showed liveness probes killing brand-new sidecar containers, and new pods took 39 s to
+  3 min to become Ready. `cpu.stat` in the container showed the sidecar throttled in 410
+  of 1,617 CPU periods at its 100m limit: enough for steady state (5-15m), not for
+  starting Python. Fixes: a `startupProbe` on every HTTP container, sidecar limit 200m,
+  preprocess 500m (it was throttled in 502 of 2,138 periods), storage 300m, probe
+  timeouts 3 s, and the app's `preStop` longer than the sidecar's. New pods are now
+  Ready in 4-6 s. This also explains the two restarts seen on 2026-11-05, which were
+  never diagnosed at the time because the events had expired.
+- **Sizing:** preprocess ~45Mi / 140m at 15 requests/s, storage ~34Mi / 50m, inference
+  app ~40Mi / 100m, sidecar ~36Mi / 15m. Requests sit just above steady state; limits
+  leave room for startup and bursts.
 
 ## FABRIC deployment
 
@@ -108,17 +113,53 @@ slice and runs `playbook-prereqs.yml`, `playbook-nfs.yml` (node1 exports `/opt/d
 and `playbook-rke2.yml`. Gridiron adds nothing to the nodes' setup. It uses the NFS
 export as-is and only writes `/opt/data/gridiron-projections.db`.
 
-1. **Images.** FABRIC nodes can't see the Mac's Docker. Either push to GHCR
-   (`scripts/images.sh push`; this makes the images public) or copy them over:
-   `docker save` the four images, copy the tarball to each node through the bastion, and
-   `sudo /var/lib/rancher/rke2/bin/ctr -n k8s.io images import gridiron.tar`.
-2. **Deploy** from node1 (or anywhere with its kubeconfig): `scripts/deploy.sh fabric`.
-3. **Demo:** `GRIDIRON_URL=http://192.168.1.1:30080 scripts/demo.sh`.
-4. **Persistence on NFS:** `scripts/reprovision.sh fabric`. With Retain, the count of
-   saved projections should be the same before and after.
+**On the Mac:**
 
-Status: not yet run on FABRIC. The template's earlier runs (GPN, GATECH) stopped at
-`Install RKE2 agent`, so the agents still need to join before step 2.
+1. `make cloud-fabric-bundle` writes three files to `cloud/dist/`:
+   `gridiron-images-amd64.tar` (the four images, cross-built for `linux/amd64`: FABRIC
+   nodes are x86-64, and images built natively on an Apple Silicon Mac fail there with
+   "exec format error"), `gridiron-deploy.tar.gz` (`k8s/` and `scripts/`) and
+   `fabric-import-images.sh`.
+2. Copy all three into the template's `home/fabric/workspace/`, which the `fabric` container
+   mounts at `/home/fabric/workspace`.
+
+**In the template notebook, after the RKE2 cell succeeds** (uses the `slice` it made):
+
+```python
+bundle = "/home/fabric/workspace/gridiron-images-amd64.tar"
+deploy = "/home/fabric/workspace/gridiron-deploy.tar.gz"
+node1 = slice.get_node("node1")
+node1.upload_file(deploy, "gridiron-deploy.tar.gz")
+node1.execute("mkdir -p gridiron && tar -C gridiron -xzf gridiron-deploy.tar.gz")
+for node in slice.get_nodes():                     # every node: any of them may run a pod
+    node.upload_file(bundle, "gridiron-images-amd64.tar")
+    node.upload_file("/home/fabric/workspace/fabric-import-images.sh", "fabric-import-images.sh")
+    node.execute("sudo bash fabric-import-images.sh gridiron-images-amd64.tar")
+```
+
+(`fabric-import-images.sh` calls RKE2's own `ctr` with `--address /run/k3s/containerd/containerd.sock`; without that
+flag `ctr` looks for a socket that does not exist on an RKE2 node.)
+
+**On node1** (SSH in with the command the notebook prints):
+
+```bash
+cd gridiron
+scripts/deploy.sh fabric                                   # NFS PV, Secret, app
+GRIDIRON_URL=http://192.168.1.1:30080 scripts/demo.sh      # dataplane IP, not 127.0.0.1
+GRIDIRON_URL=http://192.168.1.1:30080 scripts/reprovision.sh fabric   # count should survive (Retain)
+```
+
+`deploy.sh` removes the template's `default/nginx-demo` smoke-test Service first: it
+holds NodePort 30080, and the API server refuses a second claim on a port. It skips
+`yamllint` when the node doesn't have it; the server-side dry run still runs.
+
+**Status: not yet run on FABRIC.** The steps above are untested there. Three template
+runs have not produced a cluster: GATECH (2026-10-27) lost both agents' SSH connections
+during `Install RKE2 agent`; GPN (2026-11-06) failed at `Install RKE2 server` because
+`update.rke2.io` returned 404 for the "stable" channel, so the installer asked GitHub
+for a release named "stable". That lookup failed again on 2026-11-10 and recovered
+within the hour. The local copy of the template now pins
+`INSTALL_RKE2_VERSION="v1.36.6+rke2r1"` on the server and agent install tasks.
 
 ## Known limits
 

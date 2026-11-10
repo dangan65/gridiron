@@ -36,55 +36,66 @@ rotates `espn_s2` and invalidates what was recorded.
 
 ## 1. Project overview — 1 min (3 pts)
 
-Say what it is in one sentence: *a projection engine that outputs calibrated probability
-distributions for NFL player stats, not point estimates.*
+The rubric asks you to refer to **Chapter 1 of the submitted report** and say whether the
+vision changed. Anchor on that document (`Deliverable1.pdf`, in the public `478-Project`
+repo), not on this repo's longer history.
 
-Then address the rubric's actual question — **has the vision changed since Deliverable
-1?** It has, materially, and that is a strength if you name it directly:
+Say what Chapter 1 said, in one sentence: *you send Gridiron a player and a week, and it
+returns projected receptions, yards and touchdowns from that player's recent games; it
+runs as a three-stage pipeline on Kubernetes, and the model is kept basic so the focus
+is the orchestration.*
 
-> The original plan ranked sportsbook prop lines by expected value. I cancelled that on
-> 2026-09-22 (`DECISIONS.md`, D-0048) and narrowed it to the projection itself.
+**Has the vision changed? The service itself has not.** The three user stories (get a
+projection, look it up later, list a week) are exactly what the API does today. What
+changed is around it:
 
-Give the real reason, which is a measurement, not a preference: **calibration is
-testable without a sportsbook and the EV claim is not.** There is no free historical
-archive of posted prop lines, so "does it beat the market" cannot be backtested at all —
-only forward-tested, slowly. "Is my projection honest" can be validated walk-forward over
-ten seasons of free data. Show the two-question table at the top of `README.md`.
+| Chapter 1 said | Now | Why |
+|---|---|---|
+| K3s cluster in a FABRIC slice | RKE2 on FABRIC, from the course template; K3s (k3d) is the local rehearsal cluster | The instructor provides the RKE2 template. Same manifests run on both |
+| Projections saved on K3s local-path storage | Local: local-path. FABRIC: a static NFS volume on the template's export | RKE2 has no local-path provisioner; NFS lets the storage pod move between nodes |
+| API key in a Secret (the only security item) | Plus Pod Security `restricted`, NetworkPolicies, no API tokens in pods, a read-only RBAC role | Lessons 14-15 came after the report |
+| No resource plan | Requests/limits from measurement, QoS classes, ResourceQuota | Lessons 09-10 |
+
+One more sentence, because the repo shows it: alongside the course deployment there is a
+separate, much larger research pipeline (`src/gridiron/`). The cloud service does **not**
+use it. It serves the basic last-4-game average the report promised.
+
+(The sportsbook/expected-value scope that `DECISIONS.md` D-0048 cancels predates the
+report and is not in it. Leave it out unless asked: raising it here would describe a
+change from a plan the grader never saw.)
 
 ## 2. Architecture — 2 min (5 pts)
 
-Open [docs/architecture.md](docs/architecture.md). **Lead with the two-layer table**,
-because it is the thing a grader is most likely to misread:
+**Start with the diagram from the report**, as the assignment requires: open
+`Deliverable1.pdf` to section 1.3, "Architecture at 10,000 Feet". Walk it left to right
+in your own words: user → NodePort → preprocess (checks the key, builds features) →
+inference (3 replicas, each pod = model app + metrics sidecar) → storage (SQLite on a
+PVC). All internal traffic is ClusterIP.
 
-> The repo holds two systems. `src/gridiron/` is the calibrated projection pipeline —
-> LightGBM quantile grids, a negative binomial, a three-term composition, validated
-> walk-forward over ten seasons. `cloud/` is the Kubernetes deployment, and it serves a
-> last-4-game average that has deliberately never been through the calibration gate.
+Then open the as-built cloud diagram in [docs/architecture.md](docs/architecture.md) and
+say what is implemented and what is not:
 
-Say why out loud: the cloud layer exists to demonstrate deployment behaviour, so the
-model is kept trivial on purpose and the distributed-systems properties are what is
-being shown. Claiming otherwise would be the easiest way to lose credibility.
+| Component from the report | State |
+|---|---|
+| preprocess, NodePort, API key from a Secret | Implemented, verified on local K3s |
+| inference × 3 with metrics sidecar | Implemented; load spread and self-healing verified |
+| storage on a PVC, survives pod restart | Implemented; verified locally on local-path |
+| Running on FABRIC | **Not yet.** Manifests, amd64 image bundle and NFS volume are ready; the cluster has not come up (see section 4) |
 
-Then walk the two diagrams:
+Points to make on the as-built diagram: one way in (NodePort 30080), everything else
+internal; all three port levels (`nodePort 30080 → port 80 → targetPort 8080`); services
+addressed by DNS name, never by IP; NetworkPolicies default-deny with exactly the three
+designed paths allowed (preprocess → inference, inference → storage, preprocess →
+storage).
 
-- **The pipeline diagram.** Point at the "Why it is staged this way" table — each stage
-  boundary is forced by a measurement, not a preference. The strongest: 22.7% of WR/TE
-  player-weeks are *exactly* zero receiving yards, a point spike rather than a tail, so
-  availability must come out of the yardage model or every under is mispriced. Note the
-  gate sitting between the models and the board: a slice that fails calibration is not
-  served at all (`distribution.UNPRICED`).
-- **The cloud diagram.** One way in (NodePort 30080), everything else internal; all three
-  port levels (`nodePort 30080 → port 80 → targetPort 8080`); services addressed by DNS
-  name, never by IP; NetworkPolicies default-deny with exactly two paths allowed.
+**Changes from the report's architecture, with reasons:** the table in section 1. Add one
+implementation detail the report did not specify: the sidecar is a *proxy* in front of
+the model app (the app listens on localhost only), which is how it counts and times
+every request without any metrics code in the app.
 
-**Changes from the original architecture:** Phases 6-7 (lines, de-vig, EV) are deleted,
-not deferred (D-0048). The retired FastAPI dashboard is in `attic/`, removed when the
-project narrowed to a CLI (D-0002) — and then containers came *back* for the course,
-recorded as an explicit exception in `PROJECT.md` rather than a quiet reversal (D-0058).
-
-**Incomplete:** FABRIC has not been deployed to; the cloud services do not use the
-calibrated model; nothing scrapes the sidecar's metrics; the local models carry
-`provenance.git_dirty: true`.
+**If asked about the rest of the repo:** `src/gridiron/` is a separate calibrated
+projection pipeline (LightGBM quantile grids, walk-forward validated). It is not part of
+the deployed service. `docs/architecture.md` leads with a two-layer table that says so.
 
 ## 3. Technical implementation and demonstration — 4 min (12 pts)
 
@@ -110,7 +121,7 @@ rather than just existing:
 |---|---|
 | 5 | 50 requests spread 20/17/13 across 3 pods, and each sidecar's own count agrees — load balancing is real, not asserted. `topologySpreadConstraints` on `kubernetes.io/hostname` is why they land on different nodes |
 | 6 | Delete an inference pod; the ReplicaSet recreates it, and a request *during* replacement still gets a 201 |
-| 9 | Rolling restart under load: 786 requests, 0 failures — `maxUnavailable: 0` + `preStop` + graceful shutdown doing their job |
+| 9 | Rolling restart under load with 0 failed requests (about 350-420 requests per run; 4 consecutive clean runs on 2026-11-10) — `maxUnavailable: 0`, startup probes, `preStop` and graceful shutdown doing their job. Read the number off the screen when you record; do not quote one from here |
 | 10 | A privileged pod is rejected by Pod Security; `kubectl auth can-i` answers as designed; 2 NetworkPolicy paths allowed, 3 blocked |
 
 Then open the artifacts and explain them in your own words:
@@ -144,30 +155,49 @@ shared by training, the gate and serving, so they cannot drift), then
 
 ## 4. Challenges and technical decisions — 2 min (6 pts)
 
-Lead with the **cloud** one. It is on-topic for the course and it has before/after
+Lead with the **cloud** ones. They are on-topic for the course and each has before/after
 numbers, which is what distinguishes a diagnosis from a story.
 
-**The liveness/readiness probes were the inference app's largest CPU cost.**
+**A. The "zero-downtime" rollout stopped being zero-downtime.**
 
-- *Expected:* an idle service with no traffic uses near-zero CPU.
-- *Actual:* each inference app container sat at **60-77m idle**.
-- *Diagnosis:* `kubectl top` under controlled load, then reading the manifest. The probes
-  were `exec` probes, so the kubelet was starting a **new Python process every 5s**
-  (readiness) and every 10s (liveness) in every container, forever. The probe was the
-  workload.
-- *Resolution:* readiness now comes from the metrics sidecar, whose `/healthz` forwards
-  to the app — so one check still covers both containers. Liveness moved to 30s with a 5s
-  timeout. **Idle CPU fell to 4-16m**, roughly a 5x reduction.
+- *Expected:* a rolling restart of inference under load fails no requests. It had done
+  exactly that on 2026-11-05 (786 requests, 0 failed).
+- *Actual:* re-run on 2026-11-10 it failed **46 of 544** requests (502/503/504), and
+  sidecar containers were restarting mid-rollout.
+- *Diagnosis:* `kubectl get events` showed liveness probes failing with "connection
+  refused" on brand-new pods, then `Killing ... failed liveness probe`. Pod timestamps
+  showed new pods taking **39 s to 3 min** to become Ready. The container's cgroup file
+  (`/sys/fs/cgroup/cpu.stat`) showed why: the sidecar had been **throttled in 410 of
+  1,617 CPU periods**. Its limit was 100m, sized from *steady-state* use (5-15m), but
+  starting Python and importing FastAPI needs far more than that. Liveness began
+  counting after 5 s and killed containers that were merely slow to start, which made
+  them start again.
+- *Resolution:* a `startupProbe` on every HTTP container (liveness waits until the server
+  has answered once), sidecar limit 100m → 200m, probe timeouts 1 s → 3 s, preprocess
+  300m → 500m (it was throttled in 502 of 2,138 periods), and the app's `preStop` made
+  longer than the sidecar's so the app outlives it. New pods now become Ready in
+  **4-6 s**, and four consecutive runs failed 0 requests.
+- *The lesson:* a limit sized from steady-state usage can be too small for startup, and
+  one passing run was not evidence. The first result was luck on a quiet machine.
 
-Then the honest one, which is worth saying *because* it is unresolved:
+**B. The health check was the inference app's largest CPU cost.**
 
-**Two unexplained restarts, cause inferred and not confirmed.** An inference pod showed 2
-restarts around a 300-request burst. An `exec` probe that starts Python can exceed the
-default **1s** probe timeout on a busy CPU, and the kubelet counts that as a failure. But
-the events had already expired before anyone looked, so this is a hypothesis consistent
-with the evidence, not a diagnosis. The new probe allows 5s, and no restarts have
-occurred since — including through a 786-request rolling restart. Say plainly that the
-absence of recurrence is weak evidence, not proof.
+- *Expected:* an idle service uses near-zero CPU. *Actual:* **60-77m idle** per container.
+- *Diagnosis:* `kubectl top`, then the manifest. The probes were `exec` probes, so the
+  kubelet started a new Python process every 5 s and every 10 s in every container.
+- *Resolution:* readiness comes from the sidecar (its `/healthz` forwards to the app, so
+  one check covers both containers); liveness every 30 s. **Idle CPU fell to 4-16m.**
+
+**C. FABRIC, unresolved — say so plainly.** Three attempts with the course template have
+not produced a cluster. 2026-10-27 at GATECH: the server installed, then both agents
+dropped their SSH connection during `Install RKE2 agent`. 2026-11-06 at GPN: the server
+install itself failed, `curl: (22) ... 404`. The log shows the installer printing "using
+stable as release" and requesting `releases/download/stable/...`: its lookup of the
+"stable" channel at `update.rke2.io` had returned 404, so it used the channel *name* as
+a version. Reproduced from the laptop on 2026-11-10 (404), and it was answering again an
+hour later, so it is an intermittent upstream fault. *Mitigation:* the template's install
+tasks are now pinned to `v1.36.6+rke2r1`, which skips the lookup. *Not yet known:*
+whether the October agent failure had the same cause. Next step is a fresh slice.
 
 If there is time, the pipeline's best bug (**D-0039**, in `DECISIONS.md`): week-3
 projections put Justin Jefferson at **0.8 receiving yards**, yet player *ordering* was
@@ -191,10 +221,10 @@ Lead with the cloud items — they are what this course is marking.
 
 **Cloud, in priority order:**
 
-1. **Deploy to FABRIC.** Everything verified so far is on local k3d. The course
-   template's RKE2 agents still need to join the slice; earlier template runs (GPN,
-   GATECH) stopped at `Install RKE2 agent`. This is the top remaining task and the main
-   schedule risk.
+1. **Deploy to FABRIC.** Everything verified so far is on local k3d. The deploy side
+   is prepared (amd64 image bundle, NFS volume manifest, `deploy.sh fabric`), but no
+   FABRIC cluster has come up yet in three attempts (section 4, C). This is the top
+   remaining task and the main schedule risk.
 2. **Wire the real pipeline behind the inference service**, replacing the last-4-game
    average. This is what would make the two layers one system instead of two.
 3. **Scrape the sidecar's metrics.** It already emits Prometheus format; with no scraper

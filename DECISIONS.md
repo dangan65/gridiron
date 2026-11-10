@@ -1796,3 +1796,35 @@ league-scoped. They grant access to the whole ESPN account regardless of which l
 they are used with. The only change that would actually narrow the blast radius is a
 separate throwaway ESPN *account* invited to the league. Left as the user's call; the
 current posture is not leaking anything.
+
+## D-0061 — Pre-FABRIC audit of the cloud layer: what it found and what changed
+
+**Date:** 2026-11-10 · **Type:** audit and remediation, extends D-0059
+
+An audit before the first FABRIC deployment and the midpoint recording found the cloud
+layer was not ready for either. Recorded because two of the findings contradict claims
+this repo had already made.
+
+- **The "zero-downtime rollout" claim did not reproduce.** D-0059 and `cloud/README.md`
+  reported 786 requests with 0 failures from a single run. Re-run, 46 of 544 failed.
+  Cause, from events and the container's `cpu.stat`: no startup probe, and a sidecar CPU
+  limit (100m) sized from steady-state use, so liveness killed containers that were only
+  slow to start. Fixed with startup probes, larger limits (sidecar 200m, preprocess
+  500m, storage 300m), 3 s probe timeouts and an ordered shutdown. Four consecutive runs
+  then failed 0 requests. **A single passing run is not to be reported as a result
+  again; the docs now give the run count.**
+- **The images could not have run on FABRIC.** They were arm64 (built on Apple Silicon);
+  FABRIC nodes are amd64. `cloud/scripts/fabric-bundle.sh` cross-builds for amd64.
+- **`deploy.sh fabric` would have failed twice on node1:** no `yamllint` there, and the
+  template's `default/nginx-demo` already holds NodePort 30080. Both handled.
+- **The FABRIC install failure of 2026-11-06 is diagnosed:** `update.rke2.io` returned
+  404 for the "stable" channel. The local copy of the course template (outside this
+  repo, `~/fabric`) now pins `v1.36.6+rke2r1`. The 2026-10-27 agent failure is not
+  diagnosed.
+- **The run-sheet described a vision change the grader never saw** (the sportsbook scope
+  of D-0048, which predates Deliverable 1). Sections 1-2 of `docs/midpoint-demo.md` now
+  compare against the report itself and present its diagram first.
+- Docs said NetworkPolicy allows two paths; it allows three.
+
+Still true: nothing has run on FABRIC, and the FABRIC steps in `cloud/README.md` are
+untested there.

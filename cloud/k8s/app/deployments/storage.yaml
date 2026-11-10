@@ -41,18 +41,29 @@ spec:
             - { name: data, mountPath: /data }
           # Readiness: is the volume mounted and the database answering? Until it is,
           # the Service sends this Pod no traffic.
+          # Startup probe: until the server answers once, liveness and readiness don't run.
+          # Without it, a slow start under the CPU limit was killed by liveness before it
+          # finished starting (seen 2026-11-10: sidecars restarted mid-rollout, 46 of 544
+          # requests failed). Allows up to 60 s.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+            timeoutSeconds: 3
           readinessProbe:
             httpGet: { path: /healthz, port: http }
             periodSeconds: 5
+            timeoutSeconds: 3
           livenessProbe:
             httpGet: { path: /healthz, port: http }
-            initialDelaySeconds: 10
             periodSeconds: 15
+            timeoutSeconds: 3
           # Guaranteed QoS (requests == limits): the single copy of the data is the last
           # thing evicted under node pressure. Measured: ~34Mi, ~50m CPU at 300 req/20 s.
+          # Raised from 200m after its probes timed out during a sustained rollout test.
           resources:
-            requests: { cpu: 200m, memory: 128Mi }
-            limits: { cpu: 200m, memory: 128Mi }
+            requests: { cpu: 300m, memory: 128Mi }
+            limits: { cpu: 300m, memory: 128Mi }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

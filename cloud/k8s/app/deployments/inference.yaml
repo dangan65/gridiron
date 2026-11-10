@@ -48,12 +48,14 @@ spec:
           livenessProbe:
             exec:
               command: [python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
-            initialDelaySeconds: 10
+            initialDelaySeconds: 30
             periodSeconds: 30
             timeoutSeconds: 5
           lifecycle:
             # Give kube-proxy time to drop this Pod from the Service before it stops.
-            preStop: { exec: { command: [sleep, "5"] } }
+            # 10 s, against the sidecar's 5 s: the app must outlive the sidecar, or a
+            # request still in the sidecar finds the app gone and gets a 503.
+            preStop: { exec: { command: [sleep, "10"] } }
           # Burstable QoS: stateless and replicated, so it may burst to its limit and, if
           # a node is under pressure, losing one replica is survivable.
           # Measured: ~40Mi, ~85-100m CPU under load.
@@ -72,19 +74,31 @@ spec:
           ports: [{ name: http, containerPort: 8080 }]
           envFrom:
             - configMapRef: { name: gridiron-config }
+          # Startup probe: until the app answers through the sidecar once, liveness and readiness don't run.
+          # Without it, a slow start under the CPU limit was killed by liveness before it
+          # finished starting (seen 2026-11-10: sidecars restarted mid-rollout, 46 of 544
+          # requests failed). Allows up to 60 s.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+            timeoutSeconds: 3
           readinessProbe:
             httpGet: { path: /healthz, port: http }   # forwarded to the app: checks both
             periodSeconds: 5
+            timeoutSeconds: 3
           livenessProbe:
             httpGet: { path: /metrics, port: http }   # answered by the sidecar itself
-            initialDelaySeconds: 5
             periodSeconds: 15
+            timeoutSeconds: 3
           lifecycle:
             preStop: { exec: { command: [sleep, "5"] } }
-          # Measured: ~36Mi, 5-15m CPU.
+          # Measured: ~36Mi, 5-15m CPU steady. The limit was 100m; at that limit the
+          # container was throttled in 410 of 1,617 CPU periods and new pods took 39 s to
+          # 3 min to become Ready. Steady-state use is not what sizes a limit: startup is.
           resources:
-            requests: { cpu: 25m, memory: 48Mi }
-            limits: { cpu: 100m, memory: 96Mi }
+            requests: { cpu: 40m, memory: 48Mi }
+            limits: { cpu: 200m, memory: 96Mi }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

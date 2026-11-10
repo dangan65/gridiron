@@ -30,3 +30,6 @@ models/*.json
 
 # Gridiron cloud: the generated API key for the local cluster. Never committed.
 cloud/.api-key
+
+# Gridiron cloud: built FABRIC bundle (images + manifests). Rebuilt by fabric-bundle.sh.
+cloud/dist/

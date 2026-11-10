@@ -36,21 +36,32 @@ spec:
             - name: API_KEY
               valueFrom:
                 secretKeyRef: { name: gridiron-api-key, key: API_KEY }
+          # Startup probe: until the server answers once, liveness and readiness don't run.
+          # Without it, a slow start under the CPU limit was killed by liveness before it
+          # finished starting (seen 2026-11-10: sidecars restarted mid-rollout, 46 of 544
+          # requests failed). Allows up to 60 s.
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 2
+            failureThreshold: 30
+            timeoutSeconds: 3
           readinessProbe:
             httpGet: { path: /healthz, port: http }
             periodSeconds: 5
+            timeoutSeconds: 3
           livenessProbe:
             httpGet: { path: /healthz, port: http }
-            initialDelaySeconds: 10
             periodSeconds: 15
+            timeoutSeconds: 3
           lifecycle:
             preStop: { exec: { command: [sleep, "5"] } }
           # Guaranteed QoS: one replica and the only way in, so it should be the last
           # thing evicted. Measured: ~45Mi (the stats CSV is in memory), ~140m CPU at
-          # 300 requests in 20 s.
+          # 300 requests in 20 s. Raised from 300m: under a sustained rollout test it was
+          # throttled in 502 of 2,138 CPU periods and its own readiness probe timed out.
           resources:
-            requests: { cpu: 300m, memory: 128Mi }
-            limits: { cpu: 300m, memory: 128Mi }
+            requests: { cpu: 500m, memory: 128Mi }
+            limits: { cpu: 500m, memory: 128Mi }
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

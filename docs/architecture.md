@@ -202,8 +202,9 @@ flowchart LR
 Port vocabulary, deliberately all three: `nodePort 30080` → `port 80` → `targetPort
 8080`. Services are addressed by DNS name (`http://inference`), never by IP.
 
-NetworkPolicies are **default deny**, then exactly the arrows above — two paths allowed,
-three blocked, checked as demo step 10.
+NetworkPolicies are **default deny**, then exactly the arrows above. Three paths are
+allowed (preprocess → inference, inference → storage, preprocess → storage). Demo step 10
+checks two of the allowed paths and three blocked ones.
 
 ### The decisions worth defending on camera
 
@@ -238,12 +239,13 @@ Two findings from running it, both worth more than the manifests themselves:
   and 10s (liveness). Readiness now comes from the sidecar, whose `/healthz` is forwarded
   to the app and so still covers both containers; liveness moved to 30s with a 5s
   timeout. **Idle CPU fell to 4-16m.**
-- **Unexplained restarts, cause inferred rather than confirmed.** An inference pod showed
-  2 restarts around a 300-request burst. An exec probe that starts Python can exceed the
-  default 1s timeout on a busy CPU, which the kubelet counts as a failure. The events had
-  expired before anyone looked, so this is a hypothesis consistent with the evidence, not
-  a diagnosis. The new probe allows 5s and no restarts have been seen since, including
-  during a 786-request rolling restart.
+- **Limits sized from steady state were too small for startup.** A rollout test that had
+  passed once (786 requests, 0 failed) failed 46 of 544 when re-run on 2026-11-10.
+  Liveness probes were killing new sidecar containers that were still starting: at a
+  100m limit the sidecar was throttled in 410 of 1,617 CPU periods and pods took 39 s to
+  3 min to become Ready. A `startupProbe`, a 200m limit and 3 s probe timeouts brought
+  that to 4-6 s, and four consecutive runs then failed 0 requests. The two restarts
+  seen on 2026-11-05 fit the same cause. Details in `cloud/README.md`.
 
 ## What is not built
 

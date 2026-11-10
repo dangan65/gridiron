@@ -2,7 +2,7 @@
 #
 # ResourceQuota caps what the whole namespace may reserve, so a bad `kubectl scale`
 # can't take the FABRIC nodes from other work. Sized from the app's measured needs:
-# steady state reserves ~0.8 CPU / ~0.6 GiB of requests, and a rolling update adds one
+# steady state reserves ~1.1 CPU / ~0.6 GiB of requests, and a rolling update adds one
 # surge pod per Deployment on top.
 apiVersion: v1
 kind: ResourceQuota
