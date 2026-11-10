@@ -1,0 +1,57 @@
+# preprocess: the single external entry point (NodePort Service, k8s/app/services).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: preprocess
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: preprocess, app.kubernetes.io/part-of: gridiron }
+spec:
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: preprocess }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: preprocess, app.kubernetes.io/part-of: gridiron }
+    spec:
+      serviceAccountName: preprocess
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: app
+          image: ghcr.io/dangan65/gridiron-preprocess:0.2.0
+          imagePullPolicy: IfNotPresent
+          ports: [{ name: http, containerPort: 8080 }]
+          envFrom:
+            - configMapRef: { name: gridiron-config }
+          env:
+            # From a Secret created at deploy time, never from a file in the repo.
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef: { name: gridiron-api-key, key: API_KEY }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            initialDelaySeconds: 10
+            periodSeconds: 15
+          lifecycle:
+            preStop: { exec: { command: [sleep, "5"] } }
+          # Guaranteed QoS: one replica and the only way in, so it should be the last
+          # thing evicted. Measured: ~45Mi (the stats CSV is in memory), ~140m CPU at
+          # 300 requests in 20 s.
+          resources:
+            requests: { cpu: 300m, memory: 128Mi }
+            limits: { cpu: 300m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }

@@ -1,0 +1,48 @@
+# FABRIC storage: a static NFS PersistentVolume on the export the course template already
+# provides (playbook-nfs.yml: node1 exports /opt/data to 192.168.1.0/24). Same shape as
+# the lesson-07 nfs-web-db lab. NFS itself is not reconfigured; Gridiron only writes
+# /opt/data/gridiron-projections.db.
+#
+# Why NFS here and local-path locally: every FABRIC node mounts the export, so the
+# storage Pod can be rescheduled to *any* node and still find its data. That survives
+# node failure, where a local PV has no failover. NFS Pods are deliberately not pinned
+# to node1.
+#
+# Why replicas 1 + Recreate is still required: SQLite needs a single writer, and NFS
+# locking isn't something to rely on. ReadWriteOncePod would enforce one Pod
+# cluster-wide, but only CSI volumes support it, and this is the in-tree NFS plugin.
+# SQLite stays in its default rollback-journal mode: WAL needs shared memory, which
+# doesn't work over a network filesystem.
+#
+# Reclaim policy Retain: deleting the PVC/PV (or the whole app) leaves the file on NFS.
+# The lesson-04 reprovision check (delete, then apply) comes back with the same data.
+# Retain is not a backup.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: gridiron-storage-nfs
+  labels: { app.kubernetes.io/name: storage, app.kubernetes.io/part-of: gridiron }
+spec:
+  capacity:
+    storage: 1Gi                   # a request for binding; NFS does not enforce it as a quota
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""             # static: no StorageClass, no dynamic provisioner
+  mountOptions: [nfsvers=4.2, hard, timeo=600, retrans=2]
+  nfs:
+    server: 192.168.1.1
+    path: /opt/data
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: storage-data
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: storage, app.kubernetes.io/part-of: gridiron }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""             # stops the default StorageClass from provisioning instead
+  volumeName: gridiron-storage-nfs # pre-bind to the PV above
+  resources:
+    requests:
+      storage: 1Gi

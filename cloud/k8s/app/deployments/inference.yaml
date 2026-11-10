@@ -1,0 +1,91 @@
+# inference: the scaled tier. 3 stateless replicas; each Pod = model app + metrics sidecar.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inference
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: inference, app.kubernetes.io/part-of: gridiron }
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  # Zero-downtime rollout (lesson 05): bring a new Pod up and Ready before an old one
+  # goes, so serving capacity never drops below 3.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: { maxSurge: 1, maxUnavailable: 0 }
+  selector:
+    matchLabels: { app.kubernetes.io/name: inference }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: inference, app.kubernetes.io/part-of: gridiron }
+    spec:
+      serviceAccountName: inference
+      automountServiceAccountToken: false
+      # Spread replicas across nodes, so losing one FABRIC node doesn't take every
+      # replica. ScheduleAnyway = a preference, so it still runs on a 1-node cluster.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app.kubernetes.io/name: inference }
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        # The model app binds 127.0.0.1:8001: reachable only from inside the Pod.
+        - name: app
+          image: ghcr.io/dangan65/gridiron-inference:0.2.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef: { name: gridiron-config }
+          # Kubelet can't HTTP-probe a loopback-only port, so liveness is an exec probe.
+          # Every exec probe starts a Python process: measured idle CPU was 60-77m with
+          # probes every 5 s and 10 s. Readiness is left to the sidecar (its /healthz is
+          # forwarded here, so it checks both containers) and liveness runs every 30 s.
+          livenessProbe:
+            exec:
+              command: [python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/healthz', timeout=2)"]
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 5
+          lifecycle:
+            # Give kube-proxy time to drop this Pod from the Service before it stops.
+            preStop: { exec: { command: [sleep, "5"] } }
+          # Burstable QoS: stateless and replicated, so it may burst to its limit and, if
+          # a node is under pressure, losing one replica is survivable.
+          # Measured: ~40Mi, ~85-100m CPU under load.
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+        # The sidecar owns the Pod's port. Containers in a Pod share one network
+        # namespace, so it forwards to the app at 127.0.0.1:8001.
+        - name: metrics-sidecar
+          image: ghcr.io/dangan65/gridiron-metrics-sidecar:0.2.0
+          imagePullPolicy: IfNotPresent
+          ports: [{ name: http, containerPort: 8080 }]
+          envFrom:
+            - configMapRef: { name: gridiron-config }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }   # forwarded to the app: checks both
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /metrics, port: http }   # answered by the sidecar itself
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          lifecycle:
+            preStop: { exec: { command: [sleep, "5"] } }
+          # Measured: ~36Mi, 5-15m CPU.
+          resources:
+            requests: { cpu: 25m, memory: 48Mi }
+            limits: { cpu: 100m, memory: 96Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }

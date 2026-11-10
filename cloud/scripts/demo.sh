@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# The Deliverable 1 test plan (section 2.6, steps 1-7) plus the lecture topics it now
+# implements (steps 8-10), run against the live cluster.
+#   ./demo.sh            run every step
+#   ./demo.sh 4          run one step (1-10)
+#   PAUSE=1 ./demo.sh    wait for Enter between steps (for recording)
+#
+# The API key is read from cloud/.api-key and never printed: commands show it as $KEY.
+set -uo pipefail
+CLOUD="$(cd "$(dirname "$0")/.." && pwd)"
+URL="${GRIDIRON_URL:-http://localhost:30080}"
+KEY="$(tr -d '\n' < "$CLOUD/.api-key")"
+NS=gridiron
+CHASE=00-0036900        # Ja'Marr Chase
+BROWN=00-0038597        # Chase Brown
+
+bold() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+show() { printf '\033[2m$ %s\033[0m\n' "$*"; }
+pause() { [[ -n "${PAUSE:-}" ]] && read -rp "  (Enter to continue) " _; true; }
+api() {  # api METHOD PATH [JSON]  -> prints body + status, hides the key
+  local method=$1 path=$2 data=${3:-} resp
+  show "curl -X $method $URL$path -H 'X-API-Key: \$KEY' ${data:+-d '$data'}"
+  if [[ -n "$data" ]]; then
+    resp=$(curl -s -w '\n%{http_code}' -X "$method" "$URL$path" -H "X-API-Key: $KEY" -H 'Content-Type: application/json' -d "$data")
+  else
+    resp=$(curl -s -w '\n%{http_code}' -X "$method" "$URL$path" -H "X-API-Key: $KEY")
+  fi
+  echo "${resp%$'\n'*}" | python3 -m json.tool | sed 's/^/  /'
+  echo "  HTTP ${resp##*$'\n'}"
+}
+# POST /projections and print only the status code. Extra args go to curl.
+post_code() { curl -s -o /dev/null -w '%{http_code}' -X POST "$URL/projections" -H 'Content-Type: application/json' "$@"; }
+
+step1() {
+  bold "1. Happy path: valid player, week, and key -> 201 + projection"
+  api POST /projections "{\"player_id\": \"$CHASE\", \"week\": 8}"
+}
+
+step2() {
+  bold "2. Invalid input: unknown player -> 404, bad week -> 422"
+  local c
+  show "curl -X POST $URL/projections -H 'X-API-Key: \$KEY' -d '{\"player_id\": \"00-9999999\", \"week\": 8}'"
+  c=$(post_code -H "X-API-Key: $KEY" -d '{"player_id": "00-9999999", "week": 8}'); echo "  HTTP $c"
+  show "curl -X POST $URL/projections -H 'X-API-Key: \$KEY' -d '{\"player_id\": \"$CHASE\", \"week\": 25}'"
+  c=$(post_code -H "X-API-Key: $KEY" -d "{\"player_id\": \"$CHASE\", \"week\": 25}"); echo "  HTTP $c"
+}
+
+step3() {
+  bold "3. Bad key: missing or wrong X-API-Key -> 401"
+  local c
+  show "curl -X POST $URL/projections -d '{\"player_id\": \"$CHASE\", \"week\": 8}'   (no key)"
+  c=$(post_code -d "{\"player_id\": \"$CHASE\", \"week\": 8}"); echo "  HTTP $c"
+  show "curl -X POST $URL/projections -H 'X-API-Key: wrong-key' -d '{\"player_id\": \"$CHASE\", \"week\": 8}'"
+  c=$(post_code -H 'X-API-Key: wrong-key' -d "{\"player_id\": \"$CHASE\", \"week\": 8}"); echo "  HTTP $c"
+}
+
+step4() {
+  bold "4. Look it up later: GET by id, and list the week"
+  api GET /projections/1
+  api POST /projections "{\"player_id\": \"$BROWN\", \"week\": 8}" >/dev/null
+  show "curl $URL/projections?week=8 -H 'X-API-Key: \$KEY'   (summary)"
+  curl -s "$URL/projections?week=8" -H "X-API-Key: $KEY" | python3 "$CLOUD/scripts/fmt.py" week
+}
+
+step5() {
+  bold "5. Many requests: 50 in a row, spread across the inference replicas"
+  show "for i in \$(seq 50); do curl -X POST $URL/projections ...; done"
+  for _ in $(seq 50); do
+    curl -s -X POST "$URL/projections" -H "X-API-Key: $KEY" -H 'Content-Type: application/json' \
+      -d "{\"player_id\": \"$CHASE\", \"week\": 9}" -w '\n'
+  done | python3 "$CLOUD/scripts/fmt.py" spread
+  bold "   ...and each pod's metrics sidecar counted its share"
+  for pod in $(kubectl -n $NS get pods -l app.kubernetes.io/name=inference -o name); do
+    show "kubectl -n $NS exec ${pod#pod/} -c metrics-sidecar -- python -c '...GET /metrics...'"
+    kubectl -n $NS exec "${pod#pod/}" -c metrics-sidecar -- python -c \
+      "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:8080/metrics').read().decode())" \
+      | grep -E 'path="/predict"|latency_seconds_(sum|count)' | sed 's/^/    /'
+  done
+}
+
+step6() {
+  bold "6. Self-healing: delete an inference pod, Kubernetes recreates it"
+  local victim
+  victim=$(kubectl -n $NS get pods -l app.kubernetes.io/name=inference -o jsonpath='{.items[0].metadata.name}')
+  show "kubectl -n $NS get pods -l app.kubernetes.io/name=inference"
+  kubectl -n $NS get pods -l app.kubernetes.io/name=inference
+  show "kubectl -n $NS delete pod $victim --wait=false"
+  kubectl -n $NS delete pod "$victim" --wait=false
+  local c
+  c=$(post_code -H "X-API-Key: $KEY" -d "{\"player_id\": \"$CHASE\", \"week\": 10}")
+  echo "  requests keep working while it is replaced: HTTP $c"
+  sleep 1
+  kubectl -n $NS get pods -l app.kubernetes.io/name=inference
+  show "kubectl -n $NS rollout status deployment/inference"
+  kubectl -n $NS rollout status deployment/inference --timeout=120s
+  kubectl -n $NS get pods -l app.kubernetes.io/name=inference
+}
+
+step7() {
+  bold "7. Persistence: delete the storage pod, saved projections are still there"
+  show "curl $URL/projections/1   (before)"
+  local before after
+  before=$(curl -s "$URL/projections/1" -H "X-API-Key: $KEY")
+  echo "  $before"
+  show "kubectl -n $NS delete pod -l app.kubernetes.io/name=storage"
+  kubectl -n $NS delete pod -l app.kubernetes.io/name=storage
+  kubectl -n $NS rollout status deployment/storage --timeout=120s
+  kubectl -n $NS wait --for=condition=Ready pod -l app.kubernetes.io/name=storage --timeout=60s >/dev/null
+  kubectl -n $NS get pods -l app.kubernetes.io/name=storage
+  show "curl $URL/projections/1   (after, served by a brand-new pod)"
+  after=$(curl -s "$URL/projections/1" -H "X-API-Key: $KEY")
+  echo "  $after"
+  [[ "$before" == "$after" ]] && echo "  SAME RECORD: the data lived on the PersistentVolume, not in the pod." \
+                              || echo "  MISMATCH: persistence check failed"
+}
+
+# Runs a one-line Python HTTP check from inside a container (the images have no curl).
+probe() {  # probe POD CONTAINER URL
+  kubectl -n $NS exec "$1" -c "$2" -- python -c "
+import sys, urllib.request
+try:
+    r = urllib.request.urlopen(sys.argv[1], timeout=3); print('ALLOWED', r.status)
+except Exception as e:
+    print('BLOCKED', type(e).__name__)" "$3"
+}
+pod_of() { kubectl -n $NS get pod -l app.kubernetes.io/name="$1" -o jsonpath='{.items[0].metadata.name}'; }
+
+step8() {
+  bold "8. Resource observation -> control (lessons 09-10)"
+  show "kubectl -n $NS top pods --containers        # current usage, from Metrics Server"
+  kubectl -n $NS top pods --containers
+  show "kubectl -n $NS get pods -o custom-columns=POD:..,QOS:.status.qosClass,NODE:.spec.nodeName"
+  kubectl -n $NS get pods -o custom-columns='POD:.metadata.name,QOS:.status.qosClass,NODE:.spec.nodeName'
+  echo "  Guaranteed (requests == limits) for the single-copy tiers, Burstable for replicated inference."
+  show "kubectl -n $NS describe resourcequota gridiron-quota   # admission: what the namespace may reserve"
+  kubectl -n $NS describe resourcequota gridiron-quota | sed -n '/Resource/,$p'
+}
+
+step9() {
+  bold "9. Zero-downtime rolling update: traffic keeps flowing while every inference pod is replaced"
+  local log; log=$(mktemp)
+  ( while [[ ! -f "$log.stop" ]]; do
+      post_code -H "X-API-Key: $KEY" -d "{\"player_id\": \"$CHASE\", \"week\": 11}" >> "$log"; echo >> "$log"
+    done ) &
+  local loop=$!
+  show "kubectl -n $NS rollout restart deployment/inference    # while requests run in the background"
+  kubectl -n $NS rollout restart deployment/inference
+  kubectl -n $NS rollout status deployment/inference --timeout=180s
+  touch "$log.stop"; wait "$loop" 2>/dev/null
+  python3 "$CLOUD/scripts/fmt.py" codes < "$log"
+  rm -f "$log" "$log.stop"
+  show "kubectl -n $NS rollout history deployment/inference"
+  kubectl -n $NS rollout history deployment/inference
+  echo "  Roll back with: kubectl -n $NS rollout undo deployment/inference"
+}
+
+step10() {
+  bold "10a. Pod Security Standards: the namespace enforces 'restricted'"
+  show "kubectl -n $NS run pss-test --image=busybox:1.36 --restart=Never --dry-run=server -- sleep 1"
+  kubectl -n $NS run pss-test --image=busybox:1.36 --restart=Never --dry-run=server -- sleep 1 2>&1 \
+    | fold -s -w 110 | sed 's/^/  /' | head -6
+
+  bold "10b. RBAC: workloads have no API access; the viewer role is read-only and can't see Secrets"
+  local q
+  for q in "list pods --as system:serviceaccount:gridiron:inference" \
+           "get secrets --as system:serviceaccount:gridiron:preprocess" \
+           "list pods --as gridiron-viewer" \
+           "get pods/log --as gridiron-viewer" \
+           "get secrets --as gridiron-viewer" \
+           "delete pods --as gridiron-viewer" \
+           "create pods/exec --as gridiron-viewer"; do
+    # shellcheck disable=SC2086
+    printf '  %-72s %s\n' "kubectl auth can-i $q" "$(kubectl auth can-i $q -n $NS 2>/dev/null)"
+  done
+  show "kubectl -n $NS exec <inference-pod> -c app -- ls /var/run/secrets/kubernetes.io/serviceaccount"
+  kubectl -n $NS exec "$(pod_of inference)" -c app -- ls /var/run/secrets/kubernetes.io/serviceaccount 2>&1 \
+    | sed 's/^/  /' | head -2
+  echo "  (no token mounted: automountServiceAccountToken: false)"
+
+  bold "10c. NetworkPolicy: only the arrows in the architecture diagram are open"
+  local pre inf sto
+  pre=$(pod_of preprocess) inf=$(pod_of inference) sto=$(pod_of storage)
+  printf '  %-44s %s\n' "preprocess -> inference   (designed path)" "$(probe "$pre" app http://inference/healthz)"
+  printf '  %-44s %s\n' "inference  -> storage     (designed path)" "$(probe "$inf" app http://storage/healthz)"
+  printf '  %-44s %s\n' "storage    -> inference   (not in design)" "$(probe "$sto" app http://inference/healthz)"
+  printf '  %-44s %s\n' "inference  -> preprocess  (not in design)" "$(probe "$inf" app http://preprocess/healthz)"
+  printf '  %-44s %s\n' "inference  -> internet    (not in design)" "$(probe "$inf" app http://1.1.1.1/)"
+}
+
+if [[ -n "${1:-}" ]]; then "step$1"; exit; fi
+for i in 1 2 3 4 5 6 7 8 9 10; do "step$i"; pause; done

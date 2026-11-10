@@ -73,3 +73,42 @@ prune-cache:
 
 prune-cache-yes:
 	uv run python -m gridiron.prune_cache --yes
+
+# --- cloud deployment (CSC478) -------------------------------------------------
+# Separate from the CLI above: three FastAPI services on Kubernetes. See cloud/README.md.
+.PHONY: cloud-test cloud-lint cloud-images cloud-cluster cloud-deploy cloud-demo cloud-down cloud-csv \
+        cloud-reprovision cloud-troubleshoot
+# ENV=local (k3d, local-path PVC) or ENV=fabric (RKE2 slice, NFS PV on 192.168.1.1:/opt/data)
+ENV ?= local
+
+cloud-test:
+	uv run --no-project --python 3.12 --with-requirements cloud/services/requirements.txt \
+	  --with pytest==8.4.2 pytest -q -p no:cacheprovider cloud/tests
+
+cloud-csv:
+	uv run python cloud/scripts/build_stats_csv.py --seasons 2025,2026
+
+cloud-images:
+	cloud/scripts/images.sh
+
+cloud-cluster:
+	cloud/scripts/local-cluster.sh
+
+cloud-lint:
+	uvx --quiet yamllint==1.37.1 -c cloud/.yamllint.yaml cloud/k8s
+	kubectl apply --dry-run=server -f cloud/k8s/bootstrap/ >/dev/null && echo "bootstrap: server dry-run OK"
+
+cloud-deploy:
+	cloud/scripts/deploy.sh $(ENV)
+
+cloud-reprovision:
+	cloud/scripts/reprovision.sh $(ENV)
+
+cloud-troubleshoot:
+	cloud/scripts/troubleshoot.sh $(or $(SVC),inference)
+
+cloud-demo:
+	cloud/scripts/demo.sh
+
+cloud-down:
+	cloud/scripts/local-cluster.sh delete

@@ -1,0 +1,95 @@
+# Limit lateral movement (lesson 15, cluster layer). Without these, any Pod in the cluster
+# can call any other. A compromised inference container could then read every projection
+# straight from storage, or reach the internet.
+#
+# Enforced by RKE2's Canal (Calico handles policy) on FABRIC, and by k3s's built-in
+# network-policy controller on k3d. Policies are stateful: allowing a request also allows
+# its reply.
+#
+#   anyone (NodePort) -> preprocess -> inference -> storage
+#                        preprocess ---------------> storage
+# Everything else, in and out, is denied. DNS to kube-system is allowed so Service names
+# resolve.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-all
+  namespace: gridiron
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns-egress
+  namespace: gridiron
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels: { kubernetes.io/metadata.name: kube-system }
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+---
+# preprocess: accepts users from anywhere (the NodePort), calls inference and storage.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: preprocess
+  namespace: gridiron
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: preprocess }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: inference }
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: storage }
+      ports: [{ protocol: TCP, port: 8080 }]
+---
+# inference: only preprocess may call it; it may only call storage.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: inference
+  namespace: gridiron
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: inference }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: preprocess }
+      ports: [{ protocol: TCP, port: 8080 }]
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: storage }
+      ports: [{ protocol: TCP, port: 8080 }]
+---
+# storage: accepts preprocess (reads) and inference (writes); makes no calls at all.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: storage
+  namespace: gridiron
+spec:
+  podSelector:
+    matchLabels: { app.kubernetes.io/name: storage }
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: preprocess }
+        - podSelector:
+            matchLabels: { app.kubernetes.io/name: inference }
+      ports: [{ protocol: TCP, port: 8080 }]

@@ -1694,7 +1694,56 @@ Projections and Probabilities tables at the user's request. `pts_if_plays` is st
 computed — `Exp pts` is built from it — and the per-player track record still grades the
 "If he plays" prediction, since that is the number being forward-tested.
 
-## D-0058 — Hosted-LLM waiver summaries cancelled before being built; credential posture audited
+## D-0058 — Kubernetes deployment layer for CSC478, in `cloud/`
+
+**Date:** 2026-11-05 · **Type:** user ruling — departs from the "no web server, no containers" rule
+
+The user's CSC478 Cloud Engineering project (Deliverable 1) deploys Gridiron as three
+FastAPI services on Kubernetes: preprocess (NodePort, API-key check), inference (3
+replicas plus a metrics sidecar) and storage (SQLite on a PersistentVolumeClaim). It lives
+entirely under `cloud/` with its own pinned requirements, images and `make cloud-*`
+targets. The CLI, the warehouse and the calibration gate are untouched, and nothing
+under `src/gridiron/` imports from it.
+
+- **The served model is the baseline, not the calibrated pipeline.** Inference averages a
+  player's last four games (`baseline-last4-v1`), as Deliverable 1 specifies. Its numbers
+  have not been through the gate and must not be read as calibrated projections.
+- **Data is a pinned snapshot**, `cloud/services/preprocess/stats.csv`, built from the
+  warehouse by `cloud/scripts/build_stats_csv.py` (2025 + 2026 thru week 7, REG, QB/RB/WR/TE).
+- **The API key** is generated into `cloud/.api-key` (gitignored) and loaded into a
+  Kubernetes Secret. It is never committed or printed.
+
+Recorded so the departure is a decision, not drift.
+
+## D-0059 — Cloud layer aligned with the CSC478 lectures; FABRIC RKE2 is the given platform
+
+**Date:** 2026-11-05 · **Type:** user ruling, extends D-0058
+
+The user asked that the cloud layer use the course's lecture material in its code and
+in its deployment reasoning. The instructor provides the FABRIC template
+(`ngo-classes/fabric`), which builds an RKE2 cluster with an NFS export on node1. That is
+the platform the course gives every student, not a departure from Deliverable 1's
+"K3s on FABRIC". k3d (K3s in Docker) remains the local rehearsal cluster.
+
+What changed in `cloud/`, each traced to a lesson in `cloud/README.md`:
+
+- Manifests split into `bootstrap/`, `app/{config,deployments,services,policy}/` and
+  `storage/{local,fabric}/`, matching the milestone deliverable layout. The app layer
+  can be deleted and reapplied (the lesson-04 reproducibility check) without touching
+  the namespace or the Secret.
+- FABRIC storage is a static NFS PV (Retain) on the course export, not a dynamic
+  provisioner. The storage pod can reschedule to any node.
+- Security: the namespace enforces Pod Security `restricted`; per-component
+  ServiceAccounts mount no API token; a read-only viewer Role; NetworkPolicies allow
+  only the designed call paths, egress included.
+- Requests and limits were set from `kubectl top` measurements. The measurement found
+  the inference exec probe costing 60-77m idle CPU; the probe was moved and slowed.
+- Services listen on 80 with targetPort 8080; config moved into a ConfigMap; images
+  bumped to 0.2.0.
+
+Verified on the local k3d cluster: all ten demo steps pass, and reprovision comes back
+clean. Not yet run on FABRIC.
+## D-0060 — Hosted-LLM waiver summaries cancelled before being built; credential posture audited
 
 **Date:** 2026-11-06
 

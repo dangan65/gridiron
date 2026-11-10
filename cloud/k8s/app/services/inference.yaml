@@ -1,0 +1,13 @@
+# inference: internal only. kube-proxy spreads *connections* across the ready replicas'
+# EndpointSlice entries. Preprocess opens a new connection per call, so calls spread too.
+# targetPort "http" is the sidecar's port, so every request passes through the sidecar.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inference
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: inference, app.kubernetes.io/part-of: gridiron }
+spec:
+  type: ClusterIP
+  selector: { app.kubernetes.io/name: inference }
+  ports: [{ name: http, protocol: TCP, port: 80, targetPort: http }]

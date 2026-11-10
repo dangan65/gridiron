@@ -1,0 +1,18 @@
+# Local (k3d) storage: dynamic provisioning. The PVC names a StorageClass and K3s's
+# built-in local-path provisioner creates a PV on whichever node the Pod lands on.
+#
+# Lesson 07 trade-offs, accepted for a laptop:
+#   * a Local PV survives Pod replacement but not node loss (no failover), and
+#   * local-path's reclaim policy is Delete, so deleting this PVC deletes the data.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: storage-data
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: storage, app.kubernetes.io/part-of: gridiron }
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
