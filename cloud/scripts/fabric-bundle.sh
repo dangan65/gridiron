@@ -10,6 +10,7 @@
 #   cloud/dist/gridiron-images-amd64.tar   the four images; import on EVERY node
 #   cloud/dist/gridiron-deploy.tar.gz      k8s/ + scripts/; unpack on node1 only
 #   cloud/dist/fabric-import-images.sh     run on every node to load the images
+#   cloud/dist/fabric-upload.py            run in the course notebook: uploads + imports on all nodes
 # The API key is not bundled. deploy.sh generates one on node1.
 set -euo pipefail
 CLOUD="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,5 +33,5 @@ done
 tar -C "$DIST/images" -cf "$DIST/gridiron-images-amd64.tar" .
 rm -rf "$DIST/images"
 tar -C "$CLOUD" -czf "$DIST/gridiron-deploy.tar.gz" k8s scripts .yamllint.yaml
-cp "$CLOUD/scripts/fabric-import-images.sh" "$DIST/"
+cp "$CLOUD/scripts/fabric-import-images.sh" "$CLOUD/scripts/fabric-upload.py" "$DIST/"
 ls -lh "$DIST"

@@ -115,15 +115,23 @@ export as-is and only writes `/opt/data/gridiron-projections.db`.
 
 **On the Mac:**
 
-1. `make cloud-fabric-bundle` writes three files to `cloud/dist/`:
+1. `make cloud-fabric-bundle` writes four files to `cloud/dist/`:
    `gridiron-images-amd64.tar` (the four images, cross-built for `linux/amd64`: FABRIC
    nodes are x86-64, and images built natively on an Apple Silicon Mac fail there with
-   "exec format error"), `gridiron-deploy.tar.gz` (`k8s/` and `scripts/`) and
-   `fabric-import-images.sh`.
-2. Copy all three into the template's `home/fabric/workspace/`, which the `fabric` container
+   "exec format error"), `gridiron-deploy.tar.gz` (`k8s/` and `scripts/`),
+   `fabric-import-images.sh` and `fabric-upload.py`.
+2. Copy all four into the template's `home/fabric/workspace/`, which the `fabric` container
    mounts at `/home/fabric/workspace`.
 
-**In the template notebook, after the RKE2 cell succeeds** (uses the `slice` it made):
+**In the template notebook, after the RKE2 cell succeeds**, one cell does the upload and
+import on every node and stops if any node is missing an image (`-i` shares the
+notebook's `slice`):
+
+```python
+%run -i /home/fabric/workspace/fabric-upload.py
+```
+
+It is the same as doing this by hand:
 
 ```python
 bundle = "/home/fabric/workspace/gridiron-images-amd64.tar"
