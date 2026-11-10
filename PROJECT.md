@@ -72,10 +72,23 @@ Agents are cheap; orchestrator context is expensive. Push work down.
 | Models | LightGBM, scikit-learn, scipy |
 | Explanations | SHAP |
 | Interface | `typer` CLI + generated static HTML reports |
-| Jobs | cron |
+| Jobs | cron locally; GitHub Actions for the scheduled board (D-0057) |
+| Cloud layer | Kubernetes (k3d local, FABRIC RKE2) — `cloud/` only, see below |
 
-**No web server, no proxy, no local domain, no containers.** Those were removed when
-the project narrowed to a CLI; the retired files are in `attic/`.
+**The local pipeline has no web server, no proxy, no local domain and no containers.**
+Those were removed when the project narrowed to a CLI; the retired files are in `attic/`.
+
+**`cloud/` is a deliberate, recorded exception (D-0058, D-0059).** The CSC478/581 Cloud
+Engineering deliverable requires a Kubernetes deployment, so `cloud/` holds four
+containerised FastAPI services, their manifests, and the scripts that deploy them. Read
+the exception precisely:
+
+- It applies to `cloud/` only. Nothing under `src/gridiron/` grows a server, a container
+  or a port, and the pipeline keeps running on `make build` with Python alone.
+- **The cloud services do not serve this pipeline's numbers.** They serve a baseline
+  last-4-game average that has never been through the calibration gate
+  (`cloud/README.md`, "Known limits"). The two layers share a domain and a repository,
+  not a model. Never present a `cloud/` projection as a calibrated one.
 
 ### LightGBM needs OpenMP
 
@@ -253,6 +266,10 @@ gridiron/
 │   ├── report/               # weekly board, player panels, forward log
 │   ├── fantasy/              # read-only ESPN/CBS rosters, waivers
 │   └── cli.py                # typer entry point
+├── cloud/                    # CSC478 Kubernetes layer (D-0058/59) — NOT the calibrated model
+│   ├── services/             # preprocess, inference, storage, metrics_sidecar + Dockerfiles
+│   ├── k8s/                  # bootstrap (ns/quota/RBAC), app (config/deployments/services/policy), storage
+│   └── scripts/              # images, local-cluster, deploy, demo, reprovision, troubleshoot
 ├── reports/                  # calibration.html, calibration_summary.json, week.html
 ├── data/                     # gitignored: duckdb catalog, parquet caches, derived data
 └── attic/                    # retired dashboard + local-domain surface

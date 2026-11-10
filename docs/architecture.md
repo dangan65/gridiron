@@ -8,6 +8,24 @@ those is a deliberate exclusion rather than an omission.
 Read `STATUS.md` for which parts are built. Everything in the diagram below exists and
 runs today; the "not built" list is at the bottom.
 
+## Two layers, and they do not share a model
+
+This repository holds two systems. Confusing them is the easiest mistake to make here,
+so it is stated before anything else:
+
+| | `src/gridiron/` — the pipeline | `cloud/` — the CSC478 deployment |
+|---|---|---|
+| What it produces | Calibrated `P(X > t)` distributions | A point projection per player-week |
+| Model | LightGBM quantile grid + negative binomial, three-term composition, post-hoc calibrated | **A last-4-game average** |
+| Through the calibration gate? | Yes — 10 seasons walk-forward | **No. Never.** |
+| Runs as | A local CLI writing static HTML; scheduled on GitHub Actions | Four containers on Kubernetes (k3d local, FABRIC RKE2) |
+| Why it exists | The actual research question | To demonstrate Kubernetes deployment for the course |
+
+The cloud layer is a **deployment exercise with a deliberately simple model**, so the
+distributed-systems behaviour is what is being shown, not the statistics. A number served
+by `cloud/` is not a calibrated number and must never be presented as one
+(`cloud/README.md`, "Known limits"; D-0058, D-0059).
+
 ## The pipeline
 
 The composition every probability passes through, implemented once in `models/compose.py`
@@ -109,7 +127,7 @@ Each split follows from a measured property of the data, not from taste:
    post-game tables, an upcoming week has no rows at all, and the model silently
    projects near-zero for everyone. This defect is invisible in a backtest.
 
-## Deployment — scheduled CI
+## Deployment 1 — the pipeline, on scheduled CI
 
 The only non-local component. `.github/workflows/weekly.yml`:
 
@@ -152,6 +170,81 @@ Design decisions worth defending:
 - **`concurrency` with `cancel-in-progress: false`**, because two runs appending to the
   forward log concurrently would corrupt it.
 
+## Deployment 2 — the cloud layer, on Kubernetes
+
+Three FastAPI services plus a metrics sidecar, in `cloud/`. One way in, everything else
+internal. `cloud/README.md` carries the full lecture-to-artifact mapping and the measured
+sizing; this is the shape.
+
+```mermaid
+flowchart LR
+    USER(["client<br/>X-API-Key header"])
+
+    subgraph NS["namespace gridiron — Pod Security: restricted"]
+        PRE["preprocess<br/>1 replica · Guaranteed<br/>validates + fans out"]
+
+        subgraph IPOD["inference pod (2 containers)"]
+            SIDE["metrics_sidecar<br/>:8080 · forwards /healthz"]
+            APP["app<br/>127.0.0.1:8001"]
+        end
+
+        STO["storage<br/>1 replica · Guaranteed<br/>SQLite, single writer"]
+        PVC[("PVC<br/>local: local-path, Delete<br/>FABRIC: NFS PV, Retain")]
+    end
+
+    USER -->|"NodePort 30080"| PRE
+    PRE -->|"POST /predict<br/>ClusterIP http://inference:80"| SIDE
+    SIDE --> APP
+    PRE -->|"POST /projections<br/>GET /projections/:id<br/>ClusterIP http://storage:80"| STO
+    STO --> PVC
+```
+
+Port vocabulary, deliberately all three: `nodePort 30080` → `port 80` → `targetPort
+8080`. Services are addressed by DNS name (`http://inference`), never by IP.
+
+NetworkPolicies are **default deny**, then exactly the arrows above — two paths allowed,
+three blocked, checked as demo step 10.
+
+### The decisions worth defending on camera
+
+- **QoS is chosen, not inherited.** Single-copy tiers (preprocess, storage) are
+  *Guaranteed* so they are last to be evicted; replicated inference is *Burstable*,
+  because losing one of three replicas is survivable and burst headroom is worth more.
+- **Storage is 1 replica with `Recreate`.** SQLite needs a single writer, so scaling it
+  out would corrupt the database rather than speed it up. The honest consequence —
+  storage is a single point of failure, and fixing it means a network database, not more
+  replicas — is in "Known limits".
+- **Requests and limits came from measurement, not guesswork.** `kubectl top` under 300
+  requests: preprocess ~45Mi/140m peak, storage ~34Mi/50m, inference app ~40Mi/100m,
+  sidecar ~36Mi/15m. Requests sit just above steady state, limits above peak. The numbers
+  are in the manifest comments.
+- **`externalTrafficPolicy` stays `Cluster`.** With one preprocess replica, `Local` would
+  make every other node refuse the traffic.
+- **4C defense in depth.** Code: constant-time API-key comparison. Container: non-root,
+  read-only root filesystem, drop ALL capabilities. Cluster: Pod Security `restricted`,
+  no service-account tokens mounted, NetworkPolicy. The `gridiron-viewer` Role is
+  read-only with no access to Secrets and no `exec`, verified with `kubectl auth can-i`.
+- **Validate before apply.** `deploy.sh` runs `yamllint`, then `kubectl apply
+  --dry-run=server`, then the real apply, then `rollout status` per Deployment.
+- **The API-key Secret is never written to a manifest.** `deploy.sh` creates it, and
+  `cloud/.api-key` is gitignored.
+
+### What observation changed
+
+Two findings from running it, both worth more than the manifests themselves:
+
+- **The exec probe was the inference app's largest CPU cost.** Idle, each app container
+  burned 60-77m, because the kubelet was starting a Python process every 5s (readiness)
+  and 10s (liveness). Readiness now comes from the sidecar, whose `/healthz` is forwarded
+  to the app and so still covers both containers; liveness moved to 30s with a 5s
+  timeout. **Idle CPU fell to 4-16m.**
+- **Unexplained restarts, cause inferred rather than confirmed.** An inference pod showed
+  2 restarts around a 300-request burst. An exec probe that starts Python can exceed the
+  default 1s timeout on a busy CPU, which the kubelet counts as a failure. The events had
+  expired before anyone looked, so this is a hypothesis consistent with the evidence, not
+  a diagnosis. The new probe allows 5s and no restarts have been seen since, including
+  during a 786-request rolling restart.
+
 ## What is not built
 
 - Posted prop lines, de-vig, expected value — **cancelled** 2026-09-22 (D-0048), not
@@ -161,3 +254,15 @@ Design decisions worth defending:
 - A retrain from a clean tree. The current manifest records
   `provenance.git_dirty: true`, so the served artifacts are not reproducible from a
   single commit. This is the one open reproducibility defect (`STATUS.md`).
+
+In `cloud/`:
+
+- **It has not run on FABRIC yet.** Everything verified so far is on a local k3d cluster.
+  The course template's RKE2 agents still need to join the slice before `deploy.sh
+  fabric` can run.
+- **The cloud services do not use the calibrated model** — a last-4-game average stands
+  in. Wiring the real pipeline behind the inference service is the obvious next step and
+  is not done.
+- **Nothing scrapes the sidecar's metrics.** It emits Prometheus format, but with no
+  scraper there is no history, only `kubectl top`'s current state.
+- **Nothing is backed up.** A PVC is not a backup and `Retain` is not a backup.

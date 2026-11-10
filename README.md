@@ -54,7 +54,8 @@ was last refreshed and warns if the week has already been played.
 | `AUDIT.md` | The 2026-10-14 audit and what was changed in response |
 | `PLAN.md` | The original phased build plan (Phases 6-7 cancelled) |
 | `agents/`, `skills/` | Five agent definitions, five skills |
-| `.github/workflows/weekly.yml` | Scheduled board on GitHub Actions — the only non-local component |
+| `cloud/` | **CSC478 Kubernetes layer** (D-0058/59) — four services, manifests, scripts. Serves a baseline model, *not* the calibrated pipeline |
+| `.github/workflows/weekly.yml` | Scheduled board on GitHub Actions |
 | `Makefile` | CLI entry points — no server, no ports, no root |
 | `LICENSE` | MIT |
 
