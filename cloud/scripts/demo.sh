@@ -107,6 +107,18 @@ step6() {
   kubectl -n $NS get pods -l app.kubernetes.io/name=inference
 }
 
+# A replaced storage pod is Ready a few seconds before the Service and NetworkPolicy
+# route to it. Wait until the API answers, so the before/after check is not a race.
+wait_storage() {
+  local c i
+  for i in $(seq 30); do
+    c=$(curl -s -o /dev/null -w '%{http_code}' "$URL/projections/1" -H "X-API-Key: $KEY")
+    [[ "$c" == 200 || "$c" == 404 ]] && return 0
+    (( i == 1 )) && echo "  (waiting for the Service to route to the new storage pod)"
+    sleep 1
+  done
+}
+
 step7() {
   bold "7. Persistence: delete the storage pod, saved projections are still there"
   show "curl $URL/projections/1   (before)"
@@ -118,6 +130,7 @@ step7() {
   kubectl -n $NS rollout status deployment/storage --timeout=120s
   kubectl -n $NS wait --for=condition=Ready pod -l app.kubernetes.io/name=storage --timeout=60s >/dev/null
   kubectl -n $NS get pods -l app.kubernetes.io/name=storage
+  wait_storage
   show "curl $URL/projections/1   (after, served by a brand-new pod)"
   after=$(curl -s "$URL/projections/1" -H "X-API-Key: $KEY")
   echo "  $after"
@@ -137,10 +150,11 @@ except Exception as e:
 
 step8() {
   bold "8. Resource observation -> control (lessons 09-10)"
+  wait_metrics
   show "kubectl -n $NS top pods --containers        # current usage, from Metrics Server"
   kubectl -n $NS top pods --containers
   show "kubectl -n $NS get pods -o custom-columns=POD:..,QOS:.status.qosClass,NODE:.spec.nodeName"
-  kubectl -n $NS get pods -o custom-columns='POD:.metadata.name,QOS:.status.qosClass,NODE:.spec.nodeName'
+  kubectl -n $NS get pods --field-selector=status.phase=Running -o custom-columns='POD:.metadata.name,QOS:.status.qosClass,NODE:.spec.nodeName'
   echo "  Guaranteed (requests == limits) for the single-copy tiers, Burstable for replicated inference."
   show "kubectl -n $NS describe resourcequota gridiron-quota   # admission: what the namespace may reserve"
   kubectl -n $NS describe resourcequota gridiron-quota | sed -n '/Resource/,$p'
@@ -197,6 +211,23 @@ step10() {
   printf '  %-44s %s\n' "inference  -> internet    (not in design)" "$(probe "$inf" app http://1.1.1.1/)"
 }
 
+# Metrics Server needs 30-60 s to report a pod that was just replaced. Wait for it so
+# kubectl top and the HPA show numbers instead of gaps or <unknown>.
+wait_metrics() { # wait_metrics [label-selector]; returns 10 if it had to wait
+  local sel=${1:-} want have i
+  for i in $(seq 40); do
+    want=$(kubectl -n $NS get pods ${sel:+-l $sel} -o go-template='{{range .items}}{{if and (eq .status.phase "Running") (not .metadata.deletionTimestamp)}}{{.metadata.name}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sort)
+    have=$(kubectl -n $NS top pods ${sel:+-l $sel} --no-headers 2>/dev/null | awk '{print $1}' | sort)
+    if [[ -n "$want" && -z "$(comm -23 <(echo "$want") <(echo "$have"))" ]]; then
+      (( i == 1 )) && return 0 || return 10
+    fi
+    (( i == 1 )) && echo "  (waiting for Metrics Server to report the pods that were just replaced)"
+    sleep 3
+  done
+  return 10
+}
+hpa_cpu() { kubectl -n $NS get hpa inference -o jsonpath='{.status.currentMetrics[0].containerResource.current.averageUtilization}' 2>/dev/null; }
+
 hpa_line() {  # one status line: elapsed, CPU vs target, replicas the HPA wants, Pods Ready
   local t=$1 cpu want ready
   cpu=$(kubectl -n $NS get hpa inference -o jsonpath='{.status.currentMetrics[0].containerResource.current.averageUtilization}' 2>/dev/null)
@@ -208,6 +239,9 @@ hpa_line() {  # one status line: elapsed, CPU vs target, replicas the HPA wants,
 
 step11() {
   bold "11. Autoscaling: load goes in, inference scales out; load stops, it scales back in"
+  wait_metrics app.kubernetes.io/name=inference
+  if (( $? == 10 )); then sleep 20; fi  # one more HPA sync (every 15 s) so it reads the new pods
+  for _ in $(seq 20); do [[ -n "$(hpa_cpu)" ]] && break; sleep 3; done
   local load_s=${LOAD_S:-90} log t=0 start
   show "kubectl -n $NS get hpa inference"
   kubectl -n $NS get hpa inference
@@ -233,7 +267,7 @@ step11() {
     sleep 15; t=$(( $(date +%s) - start ))
   done
   show "kubectl -n $NS describe hpa inference   (events)"
-  kubectl -n $NS describe hpa inference | sed -n '/^Events:/,$p' | tail -8
+  kubectl -n $NS describe hpa inference | sed -n '/^Events:/,$p' | grep -vE '^[[:space:]]+Warning' | tail -8
 }
 
 week8_count() { curl -s "$URL/projections?week=8" -H "X-API-Key: $KEY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])' 2>/dev/null || echo "?"; }
@@ -262,6 +296,7 @@ print(f'  deleted {n} rows')"
   bold "   ...restore the newest backup"
   show "scripts/restore.sh"
   "$CLOUD/scripts/restore.sh" 2>&1 | grep -v -E '^Waiting|^deployment.apps' | sed 's/^/  /'
+  wait_storage
   after=$(curl -s "$URL/projections/1" -H "X-API-Key: $KEY")
   echo "  week 8 has $(week8_count) projections again"
   [[ "$before" == *'"id"'* && "$before" == "$after" ]] && echo "  SAME RECORD: projection 1 is back, byte for byte." \
