@@ -1,0 +1,159 @@
+# Backups of the projection database (lesson 07: "a PVC is not a backup"). Added after
+# the midpoint.
+#
+# A CronJob takes a consistent copy of the SQLite file every 15 minutes with SQLite's
+# online-backup API, which reads a snapshot while storage keeps serving, then checks the
+# copy with PRAGMA integrity_check and keeps the newest BACKUP_KEEP of them.
+# scripts/restore.sh puts one back (storage is stopped while the file is replaced).
+#
+# Where the copies go: /data/gridiron-backups/ on the same volume as the database.
+# That protects against what actually happened in testing and what a bad deploy does:
+# rows deleted, a file corrupted, a wrong version written. It does NOT protect against
+# losing the volume itself (the NFS export on node1, or a k3d node): an off-cluster copy
+# is listed under future work in cloud/README.md.
+#
+# No new image: it reuses the storage image, which already has Python and sqlite3 and is
+# already imported on every FABRIC node. No network: the namespace's default-deny
+# NetworkPolicy applies, and the job needs none. No API token.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: storage-backup
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: storage-backup, app.kubernetes.io/part-of: gridiron }
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: storage-backup-scripts
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: storage-backup, app.kubernetes.io/part-of: gridiron }
+data:
+  backup.py: |
+    """Snapshot the database into BACKUP_DIR, verify it, keep the newest BACKUP_KEEP."""
+    import os, sqlite3, time
+    from pathlib import Path
+
+    db = Path(os.environ["DB_PATH"])
+    out = Path(os.environ.get("BACKUP_DIR", "/data/gridiron-backups"))
+    keep = int(os.environ.get("BACKUP_KEEP", "12"))
+    if not db.exists():
+        raise SystemExit(f"nothing to back up: {db} does not exist yet")
+    out.mkdir(parents=True, exist_ok=True)
+    name = time.strftime("gridiron-%Y%m%dT%H%M%SZ.db", time.gmtime())
+    tmp = out / (name + ".part")
+    src, dst = sqlite3.connect(db), sqlite3.connect(tmp)
+    src.backup(dst)                      # consistent snapshot; storage keeps running
+    src.close()
+    check = dst.execute("PRAGMA integrity_check").fetchone()[0]
+    rows = dst.execute("SELECT count(*) FROM projections").fetchone()[0]
+    dst.close()
+    if check != "ok":
+        tmp.unlink()
+        raise SystemExit(f"backup failed integrity_check: {check}")
+    tmp.rename(out / name)               # only a verified copy ever gets the real name
+    backups = sorted(out.glob("gridiron-*.db"))
+    for old in backups[:-keep]:
+        old.unlink()
+    print(f"backup {name}: {rows} projections, integrity ok, "
+          f"{(out / name).stat().st_size} bytes; keeping {min(len(backups), keep)}")
+  restore.py: |
+    """Replace the database with a backup. Run only while storage is scaled to 0."""
+    import os, sqlite3, sys, time
+    from pathlib import Path
+
+    db = Path(os.environ["DB_PATH"])
+    out = Path(os.environ.get("BACKUP_DIR", "/data/gridiron-backups"))
+    backups = sorted(out.glob("gridiron-*.db"))
+    wanted = sys.argv[1] if len(sys.argv) > 1 and sys.argv[1] else None
+    src_path = out / wanted if wanted else (backups[-1] if backups else None)
+    if src_path is None or not src_path.exists():
+        raise SystemExit(f"backup not found: {wanted or 'no backups in ' + str(out)}")
+    src = sqlite3.connect(src_path)
+    check = src.execute("PRAGMA integrity_check").fetchone()[0]
+    rows = src.execute("SELECT count(*) FROM projections").fetchone()[0]
+    if check != "ok":
+        raise SystemExit(f"{src_path.name} failed integrity_check: {check}; nothing changed")
+    before = "no database"
+    if db.exists():
+        # Keep what is being replaced, so the restore itself can be undone.
+        safety = out / time.strftime("prerestore-%Y%m%dT%H%M%SZ.db", time.gmtime())
+        cur = sqlite3.connect(db)
+        before = f"{cur.execute('SELECT count(*) FROM projections').fetchone()[0]} projections"
+        keep_copy = sqlite3.connect(safety)
+        cur.backup(keep_copy)
+        keep_copy.close()
+        cur.close()
+    dst = sqlite3.connect(db)
+    src.backup(dst)
+    after = dst.execute("SELECT count(*) FROM projections").fetchone()[0]
+    dst.close()
+    src.close()
+    print(f"restored {src_path.name}: database had {before}, now {after} "
+          f"(backup held {rows}); previous contents kept as prerestore-*.db")
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: storage-backup
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: storage-backup, app.kubernetes.io/part-of: gridiron }
+spec:
+  schedule: "*/15 * * * *"
+  timeZone: Etc/UTC
+  # Never two at once, and a missed run (cluster down) is skipped, not replayed in a burst.
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: { app.kubernetes.io/name: storage-backup, app.kubernetes.io/part-of: gridiron }
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: storage-backup, app.kubernetes.io/part-of: gridiron }
+        spec:
+          restartPolicy: Never
+          serviceAccountName: storage-backup
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            fsGroup: 10001
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: backup
+              image: ghcr.io/dangan65/gridiron-storage:0.2.0
+              imagePullPolicy: IfNotPresent
+              command: [python, /scripts/backup.py]
+              envFrom:
+                - configMapRef: { name: gridiron-config }    # DB_PATH
+              env:
+                - { name: BACKUP_DIR, value: /data/gridiron-backups }
+                - { name: BACKUP_KEEP, value: "12" }          # 12 x 15 min = the last 3 hours
+              # Guaranteed and small. Sized to fit the quota at its worst moment: with
+              # inference at 6 replicas mid-rollout the namespace's CPU limits sit at
+              # 3,950m of 4,000m, and this job's 50m still fits.
+              resources:
+                requests: { cpu: 50m, memory: 64Mi }
+                limits: { cpu: 50m, memory: 64Mi }
+              volumeMounts:
+                - { name: data, mountPath: /data }
+                - { name: scripts, mountPath: /scripts, readOnly: true }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: [ALL] }
+          volumes:
+            # The same claim storage uses. RWO allows several Pods on one node: on k3d the
+            # local-path PV's node affinity places this Pod beside storage automatically;
+            # on FABRIC the NFS volume mounts on any node.
+            - name: data
+              persistentVolumeClaim: { claimName: storage-data }
+            - name: scripts
+              configMap: { name: storage-backup-scripts }

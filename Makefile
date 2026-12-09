@@ -77,7 +77,7 @@ prune-cache-yes:
 # --- cloud deployment (CSC478) -------------------------------------------------
 # Separate from the CLI above: three FastAPI services plus a metrics sidecar (four images) on Kubernetes. See cloud/README.md.
 .PHONY: cloud-test cloud-lint cloud-images cloud-cluster cloud-deploy cloud-demo cloud-down cloud-csv \
-        cloud-reprovision cloud-troubleshoot cloud-fabric-bundle
+        cloud-reprovision cloud-troubleshoot cloud-fabric-bundle cloud-smoke cloud-restore
 # ENV=local (k3d, local-path PVC) or ENV=fabric (RKE2 slice, NFS PV on 192.168.1.1:/opt/data)
 ENV ?= local
 
@@ -120,6 +120,12 @@ cloud-troubleshoot:
 
 cloud-demo:
 	cloud/scripts/demo.sh
+
+cloud-smoke:
+	cloud/scripts/smoke.sh
+
+cloud-restore:
+	cloud/scripts/restore.sh $(BACKUP)
 
 cloud-down:
 	cloud/scripts/local-cluster.sh delete

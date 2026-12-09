@@ -268,4 +268,6 @@ In `cloud/`:
   is not done.
 - **Nothing scrapes the sidecar's metrics.** It emits Prometheus format, but with no
   scraper there is no history, only `kubectl top`'s current state.
-- **Nothing is backed up.** A PVC is not a backup and `Retain` is not a backup.
+- **Backups stay on the same volume.** A CronJob snapshots the database every 15 minutes
+  and `restore.sh` restores it (since the midpoint), but the copies share the volume, so
+  losing the NFS export loses both.

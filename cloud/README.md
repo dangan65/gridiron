@@ -27,6 +27,7 @@ NetworkPolicies allow exactly the arrows above and nothing else.
 | `k8s/app/services/` | one NodePort (preprocess), two ClusterIP |
 | `k8s/app/policy/` | NetworkPolicies: default deny, plus the designed paths |
 | `k8s/app/autoscaling/` | HorizontalPodAutoscaler for inference: 3-6 replicas on the app container's CPU (added after the midpoint) |
+| `k8s/app/backup/` | Backup CronJob (every 15 min), its scripts as a ConfigMap, and its ServiceAccount (added after the midpoint) |
 | `k8s/storage/local/` | k3d: dynamic `local-path` PVC |
 | `k8s/storage/fabric/` | FABRIC: static NFS PV + PVC on the course export `192.168.1.1:/opt/data` |
 | `services/` | the four images' source and Dockerfiles (pinned base, non-root) |
@@ -44,8 +45,10 @@ make cloud-test                  # 12 tests: the services wired together in one 
 make cloud-images                # 4 images, ghcr.io/dangan65/gridiron-*:0.2.0
 make cloud-cluster               # local only: k3d, 1 server + 2 agents, images imported
 make cloud-deploy                # ENV=local (default) or ENV=fabric
-make cloud-demo                  # the 11-step demo below
+make cloud-demo                  # the 12-step demo below
 cloud/scripts/load.sh            # sustained load (WORKERS=8, SECONDS_=120) for the autoscaling test
+make cloud-smoke                 # post-deploy check: nodes, rollouts, PVC, HPA, CronJob, API
+make cloud-restore               # restore the newest backup (cloud/scripts/restore.sh --list to see them)
 make cloud-reprovision           # lesson 04: delete the app, apply it, check it comes back
 make cloud-troubleshoot SVC=inference   # lesson 06 layered checks for one Service
 make cloud-down                  # delete the local cluster
@@ -56,7 +59,7 @@ make cloud-down                  # delete the local cluster
 
 ## Demo (`scripts/demo.sh N` runs one step; `PAUSE=1` waits between steps)
 
-All eleven were last run against the local k3d cluster on 2026-12-09, with the autoscaler in place.
+All twelve were last run against the local k3d cluster on 2026-12-09, with the autoscaler and backups in place.
 
 After `make cloud-reprovision` on the local cluster the saved projections are gone
 (local-path reclaim policy is Delete), so run demo step 1 again before steps 4 and 7.
@@ -74,6 +77,7 @@ After `make cloud-reprovision` on the local cluster the saved projections are go
 | 9 | Rolling restart under load | 445/445 on 2026-12-09; before that 0 failed in 4 consecutive runs (360, 405, 376, 420 requests), after the startup-probe fix below |
 | 10 | PSS, RBAC, NetworkPolicy | privileged pod rejected; can-i answers as designed; 2 paths allowed, 3 blocked |
 | 11 | Autoscaling under load (new since the midpoint) | 8 workers for 90 s: 5,832/5,832 at 64 req/s; HPA 3 → 5 → 6, all 6 Ready ~40 s after load began; back to 3 about 140 s after it stopped |
+| 12 | Backup, disaster, restore (new since the midpoint) | backup verified (10,843 rows); all rows deleted -> 404; `restore.sh` (17 s, storage stopped) -> all 10,843 back, projection 1 identical |
 
 ## Lecture concepts and where they are used
 
@@ -87,6 +91,7 @@ After `make cloud-reprovision` on the local cluster the saved projections are go
 | 06 | Validate before apply | `yamllint` + `--dry-run=server` in `deploy.sh` and `make cloud-lint` |
 | 07 | ConfigMap vs Secret | `gridiron-config` for settings, `gridiron-api-key` Secret for the key |
 | 07 | PV/PVC, access modes, reclaim policy, static vs dynamic | local: dynamic local-path (Delete). FABRIC: static NFS PV (Retain, `storageClassName: ""`, pre-bound). Reprovision shows the difference |
+| 07 | Backups vs persistence; Jobs and CronJobs | `app/backup/`: SQLite online-backup API every 15 min, integrity-checked, newest 12 kept; `restore.sh` stops the single writer first and keeps a pre-restore copy |
 | 07 | SQLite needs a single writer, even on NFS | storage = 1 replica + `Recreate` (same as the stateful-web lab); RWOP not usable, since in-tree NFS isn't CSI; rollback journal, not WAL |
 | 09 | Observe before you size | `kubectl top` under 300 requests set every request/limit; the measurements are in the manifest comments |
 | 10 | Requests vs limits, QoS, ResourceQuota, LimitRange | Guaranteed for single-copy tiers, Burstable for replicated inference; quota + defaults in `bootstrap/01-quota.yaml` |
@@ -127,6 +132,16 @@ After `make cloud-reprovision` on the local cluster the saved projections are go
 - **What the load test found.** At 53 req/s preprocess used 447m of its 500m limit,
   while each inference app used 85-179m. Inference now scales; preprocess is a single
   Guaranteed replica, so it is the throughput ceiling. See "Known limits".
+- **Backups.** A CronJob (`k8s/app/backup/`) takes a consistent SQLite snapshot every
+  15 minutes with the online-backup API, checks it with `PRAGMA integrity_check`, and
+  keeps the newest 12. `scripts/restore.sh` stops storage, restores, keeps the replaced
+  file as `prerestore-*.db`, and starts storage again (17 s on k3d). Demo step 12 deletes
+  every row and brings all 10,843 back. Six tests (`tests/test_backup.py`) run the exact
+  scripts from the manifest.
+- **One-cell rebuild.** `fabric-upload.py` now deploys and verifies too: after the
+  template's RKE2 cell, one cell uploads, imports the images on every node, runs
+  `deploy.sh fabric` and `smoke.sh`, and prints each phase's time. On k3d a rebuild
+  from an empty namespace took 11 s to deploy and passed all 10 smoke checks.
 - **Measured again.** Every demo step was re-run on 2026-12-09 with the HPA in place.
 
 ## FABRIC deployment
@@ -146,9 +161,11 @@ export as-is and only writes `/opt/data/gridiron-projections.db`.
 2. Copy all four into the template's `home/fabric/workspace/`, which the `fabric` container
    mounts at `/home/fabric/workspace`.
 
-**In the template notebook, after the RKE2 cell succeeds**, one cell does the upload and
-import on every node and stops if any node is missing an image (`-i` shares the
-notebook's `slice`):
+**In the template notebook, after the RKE2 cell succeeds**, one cell rebuilds everything:
+it uploads the bundle, imports the images on every node (and stops if any node is
+missing one), then on node1 runs `scripts/deploy.sh fabric` and `scripts/smoke.sh`, and
+prints how long each phase took. `-i` shares the notebook's `slice`; set
+`GRIDIRON_DEPLOY = False` first to upload and import only:
 
 ```python
 %run -i /home/fabric/workspace/fabric-upload.py
@@ -205,4 +222,6 @@ within the hour. The local copy of the template now pins
   min 3 that never goes below the floor, and the HPA restores the count on its next sync.
 - `kubectl top` is current-state only. The sidecar already emits Prometheus-format
   metrics, but nothing scrapes them yet, so there is no history.
-- A PVC is not a backup, and Retain is not a backup. Nothing backs up the database.
+- Backups sit on the same volume as the database. They cover deleted rows, corruption and
+  bad deploys, not losing the volume (the NFS export on node1). Next: copy each backup
+  off the cluster. Anything saved after the newest backup (up to 15 min) is lost on restore.

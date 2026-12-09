@@ -30,7 +30,7 @@
   .kpi { border: 1px solid #d6d6d6; border-radius: 4pt; padding: 5pt 7pt; }
   .kpi b { display: block; font-size: 15pt; line-height: 1.1; }
   .kpi span { font-size: 10pt; color: #444; }
-  .new { border-left: 3px solid #257de0; background: #f4f8fd; padding: 5pt 8pt; margin: 4pt 0 8pt; break-inside: avoid; }
+  .new { border-left: 3px solid #257de0; background: #f4f8fd; padding: 5pt 8pt; margin: 4pt 0 8pt; }
   pre { font-family: Menlo, Consolas, monospace; font-size: 10pt; background: #f6f6f6; padding: 5pt 7pt; margin: 3pt 0 8pt; white-space: pre-wrap; break-inside: avoid; }
   .muted { color: #555; }
 </style>
@@ -56,15 +56,16 @@ service that heals itself, grows under load, and never loses a projection it has
 built from the player's last four games: receptions, receiving yards, rushing yards and touchdowns. It saves every answer so it can be
 looked up later by ID or listed for a whole week. These are the three user stories from Deliverable 1, and all three work.</p>
 <p>The project is about running that service the way production services are run. It is three small programs that
-Kubernetes starts, spreads across machines, restarts when they fail, updates without downtime and, since the midpoint,
-<b>scales automatically with demand</b>. It runs on a three-node RKE2 cluster on FABRIC (the course testbed) and, with the same
+Kubernetes starts, spreads across machines, restarts when they fail and updates without downtime. Since the midpoint it
+also <b>scales automatically with demand</b>, <b>backs its database up</b> every 15 minutes, and <b>rebuilds on a fresh cluster in
+one step</b>. It runs on a three-node RKE2 cluster on FABRIC (the course testbed) and, with the same
 manifests, on a local three-node k3d cluster.</p>
 
 <div class="kpis">
   <div class="kpi"><b>3 → 6 → 3</b><span>inference replicas, scaled by the autoscaler under load and back</span></div>
   <div class="kpi"><b>0 failed</b><span>of 5,832 requests during autoscaling and 445 during a rolling update</span></div>
   <div class="kpi"><b>~7 s</b><span>for a killed inference pod to be replaced and Ready again</span></div>
-  <div class="kpi"><b>Same record</b><span>after the storage pod is deleted: data lives on the volume</span></div>
+  <div class="kpi"><b>10,843 / 10,843</b><span>rows recovered from a backup after every row was deleted</span></div>
 </div>
 
 <div class="new"><b>What changed since the midpoint.</b>
@@ -74,9 +75,13 @@ manifests, on a local three-node k3d cluster.</p>
   the namespace quota.</li>
   <li><b>A repeatable load test.</b> <code>scripts/load.sh</code> (bash + curl only, so it runs on a FABRIC node) and a new demo
   step 11 that shows the scale-out and scale-in live.</li>
+  <li><b>Database backups.</b> A CronJob snapshots the database every 15 minutes and verifies each copy, and
+  <code>restore.sh</code> brings one back in 17 s (§6.1). At the midpoint nothing backed the database up.</li>
+  <li><b>A one-step rebuild.</b> One notebook cell now uploads, deploys and runs a 10-check smoke test on a new FABRIC slice
+  (§6.2). The midpoint named rebuilding from scratch as the biggest open risk.</li>
   <li><b>A measured bottleneck.</b> The load test showed the single preprocess replica at 447m of its 500m CPU limit, the
   next thing to scale (§7).</li>
-  <li><b>Everything re-measured</b> on 2026-12-09 with the autoscaler in place, and the documentation corrected (the cloud
+  <li><b>Everything re-measured</b> on 2026-12-09 with the autoscaler and backups in place, and the documentation corrected (the cloud
   README still said the layer had not run on FABRIC, which stopped being true at the midpoint).</li>
 </ol></div>
 
@@ -129,6 +134,10 @@ serves lookups. Figure 1 shows every network path that exists; the NetworkPolici
 <text x="48.0" y="362" class="b" text-anchor="middle">node1 NFS</text>
 <text x="48.0" y="376" class="s" text-anchor="middle">192.168.1.1</text>
 <text x="48.0" y="389" class="s" text-anchor="middle">/opt/data</text>
+<rect x="124" y="290" width="130" height="46" rx="5" fill="#f4f8fd" stroke="#191919" stroke-width="1.1"/>
+<text x="189.0" y="306" class="b" text-anchor="middle">backup CronJob</text>
+<text x="189.0" y="320" class="s" text-anchor="middle">every 15 min · keep 12</text>
+<polyline points="254,330 324,358" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)" stroke-dasharray="4 3"/>
 <polyline points="94,85 122,85" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/>
 <text x="48" y="124" class="s" text-anchor="middle">via NodePort 30080</text>
 <polyline points="246,72 288,72" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/>
@@ -142,7 +151,7 @@ serves lookups. Figure 1 shows every network path that exists; the NetworkPolici
 <polyline points="94,219 122,219" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)" stroke-dasharray="4 3"/>
 <polyline points="246,219 288,200" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)" stroke-dasharray="4 3"/><text x="252" y="236" class="s" text-anchor="start">scales</text></svg><!--/fig:architecture-->
 <figcaption><b>Figure 1.</b> Data flow of the cloud layer, updated for the final version (new: the HPA and metrics-server
-loop, and inference shown as 3–6 Pods). Solid arrows are request paths; dashed arrows are configuration and control. A
+loop, the backup CronJob, and inference shown as 3–6 Pods). Solid arrows are request paths; dashed arrows are configuration and control. A
 <code>POST /projections</code> goes client → preprocess → inference (sidecar → app) → storage → disk, and the saved
 record returns along the same path. Lookups go client → preprocess → storage.</figcaption>
 </figure>
@@ -156,7 +165,7 @@ record returns along the same path. Lookups go client → preprocess → storage
 <p><b>Changes from the Deliverable 1 design</b>, all made for a reason found while building: RKE2 instead of K3s (it is what the
 course's FABRIC template installs); the database on an NFS PersistentVolume on FABRIC so the storage Pod can restart on
 any node; a security layer (Pod Security <i>restricted</i>, RBAC, NetworkPolicies) and measured resource limits; and, for the
-final, the autoscaler. Every request and limit came from <code>kubectl top</code> under load, not guesswork.</p>
+final, the autoscaler and the backup CronJob. Every request and limit came from <code>kubectl top</code> under load, not guesswork.</p>
 
 <h2>3. Pod grouping and sidecar choices</h2>
 <p><b>One Pod per tier, three tiers.</b> The split follows the state each part holds. Inference remembers nothing between
@@ -336,6 +345,33 @@ shared memory that a network filesystem doesn't provide.</p>
   <li>On node1: <code>ls -l /opt/data/gridiron-projections.db</code> shows the file outside any Pod.</li>
 </ol>
 
+<h3>6.1 Backups (new since the midpoint)</h3>
+<p>A PersistentVolume keeps data through Pod failures, but it is not a backup: a bad deploy, a corrupted file or a deleted
+row is persisted just as faithfully. A <b>CronJob</b> (<code>k8s/app/backup/</code>) runs every 15 minutes. It opens the
+database with SQLite's <b>online-backup API</b>, which copies a consistent snapshot while storage keeps serving, checks the
+copy with <code>PRAGMA integrity_check</code>, and only then gives it its final name. It keeps the newest 12 (3 hours).
+It reuses the storage image, so FABRIC needs no new upload. It runs as a non-root Guaranteed 50m Pod with no network access
+and no API token, sized so it still fits the quota with inference at 6 replicas mid-rollout (exactly 4,000m of limits).</p>
+<p><b>Restore</b> (<code>scripts/restore.sh</code>) respects the single-writer rule. It scales storage to 0, runs a one-off Job that
+verifies the chosen backup and copies it over the database (keeping the replaced file as <code>prerestore-*.db</code>, so a
+restore can itself be undone), then scales storage back to 1. If anything fails, storage is started again unchanged.</p>
+<table>
+  <tr><th>Verification (demo step 12, k3d, 2026-12-09)</th><th>Result</th></tr>
+  <tr><td>Trigger the CronJob now: <code>kubectl create job --from=cronjob/storage-backup</code></td><td><code>10843 projections, integrity ok</code></td></tr>
+  <tr><td>Disaster: <code>DELETE FROM projections</code> inside the storage Pod</td><td>10,843 rows deleted; projection 1 → HTTP 404; week 8 → 0</td></tr>
+  <tr><td><code>scripts/restore.sh</code></td><td>17 s with storage stopped; all 10,843 rows back; projection 1 identical byte for byte</td></tr>
+  <tr><td>The scripts themselves</td><td>6 tests run the exact code from the manifest: rotation, corrupt backup refused, restore undoable</td></tr>
+</table>
+
+<h3>6.2 Rebuilding from scratch (new since the midpoint)</h3>
+<p>FABRIC slices expire, so the system has to come back on a brand-new cluster. After the course template's RKE2 cell, one
+notebook cell (<code>%run -i fabric-upload.py</code>) uploads the bundle, imports the images on every node, runs
+<code>deploy.sh fabric</code> (lint, server dry-run, apply, wait for every rollout) and then <code>smoke.sh</code>, and prints each phase's
+time. The smoke test checks 10 things and fails the rebuild on any of them: all nodes Ready, each Deployment fully Ready, the PVC
+Bound, the HPA reading CPU, the backup CronJob scheduled, and a real <code>POST</code> (201), read-back (200) and keyless request (401).
+On k3d, deleting the whole namespace and rebuilding took <b>11 s to deploy</b>, and the smoke test passed <b>10/10</b>.
+A new slice starts with an empty NFS export, so a rebuilt cluster starts with an empty database.</p>
+
 <h2>7. Known limitations and future work</h2>
 <table>
   <tr><th>Limitation</th><th>Consequence</th><th>Next step</th></tr>
@@ -343,8 +379,8 @@ shared memory that a network filesystem doesn't provide.</p>
       <td>Give preprocess a smaller Guaranteed size and its own HPA; raise the namespace quota to fit.</td></tr>
   <tr><td><b>storage is a single SQLite writer.</b></td><td>A single point of failure: saving pauses ~6 s while it restarts.</td>
       <td>PostgreSQL (a StatefulSet or managed), then storage can run multiple replicas.</td></tr>
-  <tr><td><b>No backups.</b> A PVC is not a backup, and Retain is not a backup.</td><td>Corruption or an accidental delete of <code>/opt/data</code> loses everything.</td>
-      <td>A CronJob using SQLite's online-backup API to a second volume, with a tested restore.</td></tr>
+  <tr><td><b>Backups share the volume.</b> They live next to the database.</td><td>They cover deleted rows, corruption and bad deploys, not losing the NFS export itself. A restore loses up to 15 min of saves.</td>
+      <td>Copy each backup off the cluster (object storage or a second NFS server).</td></tr>
   <tr><td><b>No metrics history.</b> The sidecar emits Prometheus format, but nothing scrapes it.</td><td>Only <code>kubectl top</code>'s current view; no graphs, no alerts.</td>
       <td>Prometheus scraping the sidecars; autoscale on request rate instead of CPU.</td></tr>
   <tr><td><b>Re-apply resets replicas.</b> The Deployment still says <code>replicas: 3</code>.</td><td>A <code>kubectl apply</code> during a spike drops to 3 until the next HPA sync (~15 s).</td>
@@ -352,17 +388,19 @@ shared memory that a network filesystem doesn't provide.</p>
   <tr><td><b>A baseline model.</b> The service averages the last four games.</td><td>Its numbers are not calibrated.</td>
       <td>Serve the repository's calibrated LightGBM pipeline (<code>src/gridiron/</code>) behind the same API.</td></tr>
   <tr><td><b>FABRIC is short-lived.</b> Slices expire, and the RKE2 installer's "stable" lookup failed twice.</td><td>A cluster must be rebuilt often.</td>
-      <td>RKE2 version pinned; one notebook cell uploads and imports images on every node. A full rebuild script is the next step.</td></tr>
+      <td>One notebook cell now rebuilds and verifies everything after RKE2 (§6.2). Next: automate the slice and RKE2 steps too.</td></tr>
 </table>
 
 <h2>8. Reproducing the results</h2>
-<pre>make cloud-test                   # 12 tests: services wired in one process
+<pre>make cloud-test                   # 18 tests: services + backup scripts
 make cloud-images cloud-cluster   # build 4 images, start 3-node k3d
 make cloud-deploy                 # lint, dry-run, apply (ENV=fabric)
-cloud/scripts/demo.sh             # all 11 steps; demo.sh N runs one
+make cloud-smoke                  # 10 post-deploy checks
+cloud/scripts/demo.sh             # all 12 steps; demo.sh N runs one
+cloud/scripts/restore.sh --list   # backups; restore.sh restores newest
 make cloud-fabric-bundle          # amd64 images + manifests for FABRIC</pre>
 <p>On FABRIC, after the course template's RKE2 notebook cell: <code>%run -i fabric-upload.py</code> imports the images on every
-node; then on node1, <code>scripts/deploy.sh fabric</code> and <code>GRIDIRON_URL=http://192.168.1.1:30080 scripts/demo.sh</code>.
+node, deploys, and runs the smoke test; then on node1, <code>GRIDIRON_URL=http://192.168.1.1:30080 scripts/demo.sh</code>.
 The full lecture-to-artifact map and every measurement behind the limits are in <code>cloud/README.md</code>; the architecture of
 the research pipeline the service was scaled down from is in <code>docs/architecture.md</code>.</p>
 

@@ -134,6 +134,8 @@ def architecture() -> str:
         box(326, 252, 150, 60, "storage", ["1 replica · Recreate", "SQLite, one writer"]),
         box(326, 346, 150, 60, "PVC storage-data", ["k3d: local-path, Delete", "FABRIC: NFS PV, Retain"]),
         box(2, 346, 92, 60, "node1 NFS", ["192.168.1.1", "/opt/data"], dashed=True),
+        box(124, 290, 130, 46, "backup CronJob", ["every 15 min · keep 12"], fill="#f4f8fd"),
+        line([(254, 330), (324, 358)], dashed=True),
         # request paths
         line([(94, 85), (122, 85)]),
         f'<text x="48" y="124" class="s" text-anchor="middle">via NodePort 30080</text>',

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # The Deliverable 1 test plan (section 2.6, steps 1-7) plus the lecture topics it now
-# implements (steps 8-11), run against the live cluster. Step 11 (autoscaling) was added
-# after the midpoint.
+# implements (steps 8-12), run against the live cluster. Steps 11 (autoscaling) and 12
+# (backup and restore) were added after the midpoint.
 #   ./demo.sh            run every step
-#   ./demo.sh 4          run one step (1-11)
+#   ./demo.sh 4          run one step (1-12)
 #   PAUSE=1 ./demo.sh    wait for Enter between steps (for recording)
 #
 # The API key is read from cloud/.api-key and never printed: commands show it as $KEY.
@@ -236,5 +236,38 @@ step11() {
   kubectl -n $NS describe hpa inference | sed -n '/^Events:/,$p' | tail -8
 }
 
+week8_count() { curl -s "$URL/projections?week=8" -H "X-API-Key: $KEY" | python3 -c 'import json,sys; print(json.load(sys.stdin)["count"])' 2>/dev/null || echo "?"; }
+
+step12() {
+  bold "12. Backups: a CronJob snapshots the database; a restore undoes a disaster"
+  local job before after code
+  show "kubectl -n $NS get cronjob storage-backup"
+  kubectl -n $NS get cronjob storage-backup
+  job="backup-now-$(date +%s)"
+  show "kubectl -n $NS create job $job --from=cronjob/storage-backup    # don't wait 15 min"
+  kubectl -n $NS create job "$job" --from=cronjob/storage-backup >/dev/null
+  kubectl -n $NS wait --for=condition=complete "job/$job" --timeout=120s >/dev/null
+  kubectl -n $NS logs "job/$job" | sed 's/^/  /'
+  before=$(curl -s "$URL/projections/1" -H "X-API-Key: $KEY")
+  echo "  week 8 has $(week8_count) projections; projection 1 is saved"
+
+  bold "   ...disaster: every saved projection is deleted"
+  show "kubectl -n $NS exec deploy/storage -- python -c '...DELETE FROM projections...'"
+  kubectl -n $NS exec deploy/storage -c app -- python -c "import os, sqlite3
+c = sqlite3.connect(os.environ['DB_PATH']); n = c.execute('DELETE FROM projections').rowcount; c.commit()
+print(f'  deleted {n} rows')"
+  code=$(curl -s -o /dev/null -w '%{http_code}' "$URL/projections/1" -H "X-API-Key: $KEY")
+  echo "  projection 1 now: HTTP $code; week 8 has $(week8_count) projections"
+
+  bold "   ...restore the newest backup"
+  show "scripts/restore.sh"
+  "$CLOUD/scripts/restore.sh" 2>&1 | grep -v -E '^Waiting|^deployment.apps' | sed 's/^/  /'
+  after=$(curl -s "$URL/projections/1" -H "X-API-Key: $KEY")
+  echo "  week 8 has $(week8_count) projections again"
+  [[ "$before" == *'"id"'* && "$before" == "$after" ]] && echo "  SAME RECORD: projection 1 is back, byte for byte." \
+                                || echo "  MISMATCH: restore check failed"
+  kubectl -n $NS delete job "$job" --wait=false >/dev/null
+}
+
 if [[ -n "${1:-}" ]]; then "step$1"; exit; fi
-for i in 1 2 3 4 5 6 7 8 9 10 11; do "step$i"; pause; done
+for i in 1 2 3 4 5 6 7 8 9 10 11 12; do "step$i"; pause; done
