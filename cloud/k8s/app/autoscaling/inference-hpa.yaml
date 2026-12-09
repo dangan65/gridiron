@@ -1,0 +1,53 @@
+# HorizontalPodAutoscaler for the inference tier (lesson 10: observe, then control).
+#
+# Inference is the only tier that can take more copies: it keeps no state, and every
+# replica serves any request. preprocess reserves a full 500m (Guaranteed) and storage is
+# a single SQLite writer, so neither is autoscaled. See "Known limits" in cloud/README.md.
+#
+# Metric: CPU of the `app` container only (ContainerResource, GA since Kubernetes 1.30),
+# not the whole Pod. The sidecar's CPU follows the app's, but it would dilute the signal.
+# Target 80% of the app's 50m request = 40m average. Measured 2026-12-09 on k3d:
+#   idle            4-16m per app container  -> stays at 3
+#   53 requests/s   85-179m per app container -> scales out to 6
+#
+# Bounds: min 3 keeps the midpoint's spread (one copy per node). Max 6 is what the
+# namespace quota allows with a rolling update in flight: 6 x 90m requests + preprocess
+# 500m + storage 300m + one 90m surge Pod = 1,430m of the 2 CPU quota, and 6 x 450m limits
+# + 800m + one 450m surge = 3,950m of 4 CPU.
+#
+# The Deployment still says `replicas: 3`. `kubectl apply` resets the count to 3 while the
+# HPA has it higher; with min 3 that is never below the floor, and the HPA scales back
+# out within one 15 s sync if the load is still there.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: inference
+  namespace: gridiron
+  labels: { app.kubernetes.io/name: inference, app.kubernetes.io/part-of: gridiron }
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: inference
+  minReplicas: 3
+  maxReplicas: 6
+  metrics:
+    - type: ContainerResource
+      containerResource:
+        name: cpu
+        container: app
+        target: { type: Utilization, averageUtilization: 80 }
+  behavior:
+    # Scale out fast: up to 2 Pods every 15 s, no waiting. New Pods are Ready in 4-6 s
+    # (startup probe), so extra copies help within one sync period.
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      policies: [{ type: Pods, value: 2, periodSeconds: 15 }]
+      selectPolicy: Max
+    # Scale in slowly: the highest recommendation of the last 60 s wins, then at most one
+    # Pod every 30 s. The default window is 300 s; 60 s keeps a short burst from flapping
+    # while still returning to 3 within a few minutes.
+    scaleDown:
+      stabilizationWindowSeconds: 60
+      policies: [{ type: Pods, value: 1, periodSeconds: 30 }]
+      selectPolicy: Max

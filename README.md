@@ -1,5 +1,11 @@
 # Gridiron
 
+> **CSC 478 final submission.** The final technical report is
+> [`Final_Report.pdf`](Final_Report.pdf) (source: `docs/final-report/`). The Kubernetes
+> deployment it describes is in [`cloud/`](cloud/README.md): three services and a metrics
+> sidecar on FABRIC RKE2 (or local k3d), with autoscaling, self-healing, zero-downtime
+> updates and persistent storage. Midpoint video: https://youtu.be/HAD99T5H8eY
+
 A local CLI tool that builds its own weekly NFL player projections as **probability
 distributions** — calibrated `P(X > t)` at any threshold — and publishes them on a static
 weekly board, with read-only views of your own fantasy league.
@@ -59,7 +65,6 @@ was last refreshed and warns if the week has already been played.
 | `DECISIONS.md` | Every ruling, newest at the bottom |
 | `AUDIT.md` | The 2026-10-14 audit and what was changed in response |
 | `PLAN.md` | The original phased build plan (Phases 6-7 cancelled) |
-| `agents/`, `skills/` | Five agent definitions, five skills |
 | `cloud/` | **CSC478 Kubernetes layer** (D-0058/59) — three FastAPI services plus a metrics sidecar (four images), manifests, scripts. Serves a baseline model, *not* the calibrated pipeline |
 | `.github/workflows/weekly.yml` | Scheduled board on GitHub Actions |
 | `Makefile` | CLI entry points — no server, no ports, no root |

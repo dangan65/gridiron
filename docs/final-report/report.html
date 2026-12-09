@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Gridiron on Kubernetes: Final Technical Report</title>
+<style>
+  @page { size: Letter; margin: 1in; }
+  * { box-sizing: border-box; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body { font-family: Helvetica, Arial, sans-serif; font-size: 10pt; line-height: 1.38; color: #191919; margin: 0; }
+  h1 { font-size: 18pt; line-height: 1.2; margin: 0 0 4pt; }
+  h2 { font-size: 12.5pt; margin: 16pt 0 5pt; padding-bottom: 2pt; border-bottom: 1px solid #c8c8c8; break-after: avoid; }
+  h3 { font-size: 10.5pt; margin: 10pt 0 3pt; break-after: avoid; }
+  p { margin: 0 0 6pt; }
+  ul, ol { margin: 0 0 6pt; padding-left: 16pt; }
+  li { margin: 0 0 2pt; }
+  code, .mono { font-family: Menlo, Consolas, monospace; font-size: 10pt; }
+  table { width: 100%; border-collapse: collapse; margin: 3pt 0 8pt; font-size: 10pt; break-inside: avoid; }
+  th, td { text-align: left; vertical-align: top; padding: 2.5pt 5pt; border-bottom: 1px solid #e0e0e0; }
+  th { border-bottom: 1px solid #191919; font-weight: 600; }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  figure { margin: 6pt 0 10pt; break-inside: avoid; }
+  figcaption { font-size: 10pt; color: #444; margin-top: 3pt; }
+  .front { border-bottom: 2px solid #191919; padding-bottom: 8pt; margin-bottom: 10pt; }
+  .front .sub { font-size: 11pt; color: #444; margin: 0 0 6pt; }
+  .front table { margin: 0; width: auto; }
+  .front td { border: 0; padding: 0 12pt 1pt 0; }
+  .pitch { font-size: 11pt; line-height: 1.4; margin: 0 0 8pt; }
+  .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6pt; margin: 6pt 0 10pt; }
+  .kpi { border: 1px solid #d6d6d6; border-radius: 4pt; padding: 5pt 7pt; }
+  .kpi b { display: block; font-size: 15pt; line-height: 1.1; }
+  .kpi span { font-size: 10pt; color: #444; }
+  .new { border-left: 3px solid #257de0; background: #f4f8fd; padding: 5pt 8pt; margin: 4pt 0 8pt; break-inside: avoid; }
+  pre { font-family: Menlo, Consolas, monospace; font-size: 10pt; background: #f6f6f6; padding: 5pt 7pt; margin: 3pt 0 8pt; white-space: pre-wrap; break-inside: avoid; }
+  .muted { color: #555; }
+</style>
+</head>
+<body>
+
+<div class="front">
+  <h1>Gridiron on Kubernetes</h1>
+  <p class="sub">A self-healing, autoscaling NFL player-projection service on FABRIC. Final Technical Report.</p>
+  <table>
+    <tr><td><b>Author</b></td><td>Dan Gannon</td></tr>
+    <tr><td><b>Course</b></td><td>CSC 478, Cloud Computing · Fall 2026 · Final project</td></tr>
+    <tr><td><b>Repository</b></td><td>github.com/dangan65/gridiron (cloud layer in <code>cloud/</code>)</td></tr>
+    <tr><td><b>Date</b></td><td>December 9, 2026</td></tr>
+  </table>
+</div>
+
+<h2>1. Overview</h2>
+<p class="pitch"><b>Send a player and a week, get his projected catches, yards and touchdowns back in milliseconds, from a
+service that heals itself, grows under load, and never loses a projection it has saved.</b></p>
+<p>Every week fantasy-football players have to decide who to start. Gridiron answers the first question they ask:
+<i>what is this player likely to do this week?</i> A client posts a player ID and a week, and Gridiron returns a projection
+built from the player's last four games: receptions, receiving yards, rushing yards and touchdowns. It saves every answer so it can be
+looked up later by ID or listed for a whole week. These are the three user stories from Deliverable 1, and all three work.</p>
+<p>The project is about running that service the way production services are run. It is three small programs that
+Kubernetes starts, spreads across machines, restarts when they fail, updates without downtime and, since the midpoint,
+<b>scales automatically with demand</b>. It runs on a three-node RKE2 cluster on FABRIC (the course testbed) and, with the same
+manifests, on a local three-node k3d cluster.</p>
+
+<div class="kpis">
+  <div class="kpi"><b>3 → 6 → 3</b><span>inference replicas, scaled by the autoscaler under load and back</span></div>
+  <div class="kpi"><b>0 failed</b><span>of 5,832 requests during autoscaling and 445 during a rolling update</span></div>
+  <div class="kpi"><b>~7 s</b><span>for a killed inference pod to be replaced and Ready again</span></div>
+  <div class="kpi"><b>Same record</b><span>after the storage pod is deleted: data lives on the volume</span></div>
+</div>
+
+<div class="new"><b>What changed since the midpoint.</b>
+<ol style="margin:3pt 0 0">
+  <li><b>Horizontal Pod Autoscaling.</b> At the midpoint inference was fixed at 3 replicas whatever the load. A
+  HorizontalPodAutoscaler now sizes it between 3 and 6 on the app container's CPU (§5.2), with its maximum derived from
+  the namespace quota.</li>
+  <li><b>A repeatable load test.</b> <code>scripts/load.sh</code> (bash + curl only, so it runs on a FABRIC node) and a new demo
+  step 11 that shows the scale-out and scale-in live.</li>
+  <li><b>A measured bottleneck.</b> The load test showed the single preprocess replica at 447m of its 500m CPU limit, the
+  next thing to scale (§7).</li>
+  <li><b>Everything re-measured</b> on 2026-12-09 with the autoscaler in place, and the documentation corrected (the cloud
+  README still said the layer had not run on FABRIC, which stopped being true at the midpoint).</li>
+</ol></div>
+
+<h2>2. Architecture recap and data flow</h2>
+<p>Three Deployments, one namespace, one way in. <b>preprocess</b> is the front door: it checks the API key, validates the
+request, and looks up the player's last four games. <b>inference</b> turns those games into the projection and is the only tier
+that holds no state, so it is the one that scales. <b>storage</b> saves each projection in SQLite on a PersistentVolume and
+serves lookups. Figure 1 shows every network path that exists; the NetworkPolicies allow exactly these arrows and nothing else.</p>
+
+<figure>
+<!--fig:architecture--><svg viewBox="0 0 520 424" width="100%" role="img" aria-label="Data-flow diagram of the Gridiron cloud layer"><defs><marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#191919"/></marker></defs><style>.b{font:600 11.5px Helvetica,Arial,sans-serif;fill:#191919}.s{font:10.5px Helvetica,Arial,sans-serif;fill:#333}</style><rect x="112" y="2" width="406" height="420" rx="8" fill="#fafafa" stroke="#666666" stroke-dasharray="6 4"/>
+<text x="122" y="18" class="b">namespace gridiron</text>
+<text x="122" y="31" class="s">Pod Security restricted · default-deny NetworkPolicy</text>
+<rect x="2" y="62" width="92" height="46" rx="5" fill="#ffffff" stroke="#191919" stroke-width="1.1"/>
+<text x="48.0" y="78" class="b" text-anchor="middle">Client</text>
+<text x="48.0" y="92" class="s" text-anchor="middle">X-API-Key header</text>
+<rect x="124" y="52" width="122" height="60" rx="5" fill="#ffffff" stroke="#191919" stroke-width="1.1"/>
+<text x="185.0" y="68" class="b" text-anchor="middle">preprocess</text>
+<text x="185.0" y="82" class="s" text-anchor="middle">1 replica · Guaranteed</text>
+<text x="185.0" y="95" class="s" text-anchor="middle">key check, validate</text>
+<rect x="124" y="128" width="122" height="46" rx="5" fill="#ffffff" stroke="#191919" stroke-width="1.1" stroke-dasharray="5 3"/>
+<text x="185.0" y="144" class="b" text-anchor="middle">Secret</text>
+<text x="185.0" y="158" class="s" text-anchor="middle">gridiron-api-key</text>
+<rect x="124" y="196" width="122" height="46" rx="5" fill="#f4f8fd" stroke="#191919" stroke-width="1.1"/>
+<text x="185.0" y="212" class="b" text-anchor="middle">HPA inference</text>
+<text x="185.0" y="226" class="s" text-anchor="middle">3–6 · app CPU 80%</text>
+<rect x="2" y="196" width="92" height="46" rx="5" fill="#ffffff" stroke="#191919" stroke-width="1.1" stroke-dasharray="5 3"/>
+<text x="48.0" y="212" class="b" text-anchor="middle">metrics-server</text>
+<text x="48.0" y="226" class="s" text-anchor="middle">CPU samples</text>
+<rect x="290" y="42" width="222" height="168" rx="7" fill="#ffffff" stroke="#191919" stroke-width="1.1"/>
+<text x="401" y="59" class="b" text-anchor="middle">inference Pods × 3–6</text>
+<text x="401" y="73" class="s" text-anchor="middle">Burstable · spread across nodes</text>
+<rect x="304" y="82" width="194" height="46" rx="5" fill="#f4f8fd" stroke="#191919" stroke-width="1.1"/>
+<text x="401.0" y="98" class="b" text-anchor="middle">metrics-sidecar :8080</text>
+<text x="401.0" y="112" class="s" text-anchor="middle">counts, times; GET /metrics</text>
+<rect x="304" y="152" width="194" height="46" rx="5" fill="#ffffff" stroke="#191919" stroke-width="1.1"/>
+<text x="401.0" y="168" class="b" text-anchor="middle">app 127.0.0.1:8001</text>
+<text x="401.0" y="182" class="s" text-anchor="middle">last-4-game average</text>
+<polyline points="401,128 401,150" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/>
+<text x="406" y="143" class="s">localhost</text>
+<rect x="326" y="252" width="150" height="60" rx="5" fill="#ffffff" stroke="#191919" stroke-width="1.1"/>
+<text x="401.0" y="268" class="b" text-anchor="middle">storage</text>
+<text x="401.0" y="282" class="s" text-anchor="middle">1 replica · Recreate</text>
+<text x="401.0" y="295" class="s" text-anchor="middle">SQLite, one writer</text>
+<rect x="326" y="346" width="150" height="60" rx="5" fill="#ffffff" stroke="#191919" stroke-width="1.1"/>
+<text x="401.0" y="362" class="b" text-anchor="middle">PVC storage-data</text>
+<text x="401.0" y="376" class="s" text-anchor="middle">k3d: local-path, Delete</text>
+<text x="401.0" y="389" class="s" text-anchor="middle">FABRIC: NFS PV, Retain</text>
+<rect x="2" y="346" width="92" height="60" rx="5" fill="#ffffff" stroke="#191919" stroke-width="1.1" stroke-dasharray="5 3"/>
+<text x="48.0" y="362" class="b" text-anchor="middle">node1 NFS</text>
+<text x="48.0" y="376" class="s" text-anchor="middle">192.168.1.1</text>
+<text x="48.0" y="389" class="s" text-anchor="middle">/opt/data</text>
+<polyline points="94,85 122,85" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/>
+<text x="48" y="124" class="s" text-anchor="middle">via NodePort 30080</text>
+<polyline points="246,72 288,72" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/>
+<text x="267" y="66" class="s" text-anchor="middle">POST</text>
+<polyline points="401,210 401,250" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/><text x="407" y="234" class="s" text-anchor="start">POST /projections</text>
+<polyline points="246,100 268,100 268,282 324,282" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/>
+<text x="274" y="300" class="s">GET by id,</text><text x="274" y="313" class="s">list a week</text>
+<polyline points="401,312 401,344" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/>
+<polyline points="326,376 96,376" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)"/><text x="210" y="370" class="s" text-anchor="middle">mount</text>
+<polyline points="185,128 185,114" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)" stroke-dasharray="4 3"/>
+<polyline points="94,219 122,219" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)" stroke-dasharray="4 3"/>
+<polyline points="246,219 288,200" fill="none" stroke="#191919" stroke-width="1.1" marker-end="url(#ah)" stroke-dasharray="4 3"/><text x="252" y="236" class="s" text-anchor="start">scales</text></svg><!--/fig:architecture-->
+<figcaption><b>Figure 1.</b> Data flow of the cloud layer, updated for the final version (new: the HPA and metrics-server
+loop, and inference shown as 3–6 Pods). Solid arrows are request paths; dashed arrows are configuration and control. A
+<code>POST /projections</code> goes client → preprocess → inference (sidecar → app) → storage → disk, and the saved
+record returns along the same path. Lookups go client → preprocess → storage.</figcaption>
+</figure>
+
+<table>
+  <tr><th>Tier</th><th>Replicas</th><th>QoS</th><th>CPU request → limit</th><th>Why this shape</th></tr>
+  <tr><td>preprocess</td><td>1</td><td>Guaranteed</td><td class="mono">500m → 500m</td><td>Single entry point; Guaranteed so it is the last to be evicted</td></tr>
+  <tr><td>inference (app + sidecar)</td><td>3–6 (HPA)</td><td>Burstable</td><td class="mono">90m → 450m</td><td>Stateless and replicated: may burst; losing one copy is survivable</td></tr>
+  <tr><td>storage</td><td>1, <code>Recreate</code></td><td>Guaranteed</td><td class="mono">300m → 300m</td><td>SQLite needs exactly one writer</td></tr>
+</table>
+<p><b>Changes from the Deliverable 1 design</b>, all made for a reason found while building: RKE2 instead of K3s (it is what the
+course's FABRIC template installs); the database on an NFS PersistentVolume on FABRIC so the storage Pod can restart on
+any node; a security layer (Pod Security <i>restricted</i>, RBAC, NetworkPolicies) and measured resource limits; and, for the
+final, the autoscaler. Every request and limit came from <code>kubectl top</code> under load, not guesswork.</p>
+
+<h2>3. Pod grouping and sidecar choices</h2>
+<p><b>One Pod per tier, three tiers.</b> The split follows the state each part holds. Inference remembers nothing between
+requests, so copies can be added or killed freely. Storage holds the data, so copies would disagree. Preprocess holds the
+key check and the player table. Splitting them lets each scale and fail on its own: inference went from 3 to 6 copies
+without touching the other two. Putting preprocess and inference in one Pod would have saved a network hop but forced them to
+scale together, and the load test showed they need different amounts of CPU (447m against about 135m per inference copy).</p>
+<p><b>The one multi-container Pod: inference = app + metrics sidecar.</b> Containers in a Pod share a network namespace, so
+the sidecar reaches the app at <code>127.0.0.1:8001</code> while the Service sends traffic to the sidecar on <code>:8080</code>.
+The app binds loopback only, so nothing outside its own Pod can reach it. Every request passes through the sidecar, which
+counts and times it and publishes Prometheus-format <code>/metrics</code>, without a line of metrics code in the model app. That is
+the point of the pattern: the app stays a pure model, and observability is attached rather than built in.</p>
+<p>The sidecar also carries the Pod's health. Its <code>/healthz</code> is forwarded to the app, so one readiness probe checks
+both containers. This came from measurement: an exec probe in the app was starting a Python process every 5 s and was the
+app's biggest CPU cost (60–77m idle). Moving readiness to the sidecar cut idle CPU to 4–16m. A <code>startupProbe</code> on every
+HTTP container and shutdown hooks that let the app outlive its sidecar (<code>preStop</code> 10 s against 5 s) keep a
+replacement Pod from being killed while it starts or dropping requests while it stops.</p>
+
+<h2>4. Services and routing</h2>
+<table>
+  <tr><th>Service</th><th>Type</th><th>Ports</th><th>Reached by</th></tr>
+  <tr><td>preprocess</td><td>NodePort</td><td class="mono">30080 → 80 → 8080</td><td>Clients outside the cluster (FABRIC: <code>192.168.1.x:30080</code>)</td></tr>
+  <tr><td>inference</td><td>ClusterIP</td><td class="mono">80 → 8080 (sidecar)</td><td><code>http://inference</code>, from preprocess only</td></tr>
+  <tr><td>storage</td><td>ClusterIP</td><td class="mono">80 → 8080</td><td><code>http://storage</code>, from preprocess and inference only</td></tr>
+</table>
+<table>
+  <tr><th>Route</th><th>Path through the cluster</th><th>Responses</th></tr>
+  <tr><td class="mono">POST /projections</td><td>preprocess → inference <code>/predict</code> → storage <code>/projections</code></td><td>201 + saved record; 401 bad key; 404 unknown player; 422 bad week</td></tr>
+  <tr><td class="mono">GET /projections/{id}</td><td>preprocess → storage</td><td>200 record, 404 if absent</td></tr>
+  <tr><td class="mono">GET /projections?week=N</td><td>preprocess → storage</td><td>200 list for the week</td></tr>
+  <tr><td class="mono">GET /healthz</td><td>each Pod (probes)</td><td>200 when ready</td></tr>
+</table>
+<p><b>One way in, enforced.</b> A ResourceQuota allows exactly one NodePort (<code>services.nodeports: 1</code>) and no
+LoadBalancers, so a second entry point is refused at admission, not just discouraged. Services address each other by DNS
+name, never by IP, so Pods can be replaced freely. <code>externalTrafficPolicy</code> stays <code>Cluster</code>: with one
+preprocess replica, <code>Local</code> would make the other two nodes refuse traffic. The API key lives in a Secret created by
+<code>deploy.sh</code>, never in a manifest or in git, and is compared in constant time.</p>
+<p><b>Routing is also access control.</b> NetworkPolicies start from default-deny and open only the arrows in Figure 1, plus
+DNS. Measured with real connections from inside the Pods (demo step 10c): preprocess → inference and inference → storage are
+<b>allowed</b>; storage → inference, inference → preprocess and inference → internet are <b>blocked</b>. Pod Security
+<i>restricted</i> rejects a privileged test Pod; no workload has a service-account token or any Kubernetes API permission; and a
+<code>gridiron-viewer</code> Role can read Pods and logs but not Secrets, <code>exec</code> or delete.</p>
+
+<h2>5. Scaling and self-healing results</h2>
+<p class="muted">Results below are from <code>cloud/scripts/demo.sh</code> on the local three-node k3d cluster on 2026-12-09, using
+the same manifests that run on FABRIC. The final video repeats them on the FABRIC slice.</p>
+
+<h3>5.1 Load balancing across replicas</h3>
+<p>Fifty identical requests in a row: <b>50/50 succeeded</b>, served 24 / 13 / 13 by the three inference Pods (from each reply's
+<code>served_by</code>). Each Pod's sidecar counter rose by exactly its share. The ClusterIP Service spreads connections; nothing
+in the app knows how many copies exist.</p>
+
+<h3>5.2 Horizontal Pod Autoscaling (new since the midpoint)</h3>
+<p>The HPA watches the CPU of the <code>app</code> container only (a <i>ContainerResource</i> metric), because the sidecar would
+dilute the signal. Its target is 80% of the app's 50m request. Idle replicas use 4–16m, so it stays at 3 at rest. Bounds and pace:</p>
+<ul>
+  <li><b>min 3</b> keeps one copy per node, as at the midpoint. <b>max 6</b> is what the quota allows with a rolling update in
+  flight: 6 × 90m + 500m + 300m + one 90m surge Pod = 1,430m of the 2-CPU request quota, and 3,950m of the 4-CPU limit quota.</li>
+  <li><b>Scale out fast</b> (up to 2 Pods per 15 s, no stabilization), since new Pods are Ready in 4–7 s. <b>Scale in slowly</b>
+  (60 s stabilization, then 1 Pod per 30 s), so a short lull doesn't throw away capacity.</li>
+</ul>
+<figure>
+<!--fig:scaling--><svg viewBox="0 0 520 264" width="100%" role="img" aria-label="Ready replicas rise from 3 to 6 within about 40 seconds of load and return to 3 about 140 seconds after it stops; app CPU peaks at 335 percent of request"><style>.t{font:600 11px Helvetica,Arial,sans-serif;fill:#191919}.a{font:10px Helvetica,Arial,sans-serif;fill:#666666}</style><text x="44" y="18" class="t">Ready inference replicas</text>
+<rect x="44.0" y="26" width="174.8" height="70" fill="#e6ecf4"/>
+<line x1="44" x2="510" y1="96.0" y2="96.0" stroke="#e3e3e3"/>
+<text x="38" y="99.5" class="a" text-anchor="end">0</text>
+<line x1="44" x2="510" y1="61.0" y2="61.0" stroke="#e3e3e3"/>
+<text x="38" y="64.5" class="a" text-anchor="end">3</text>
+<line x1="44" x2="510" y1="26.0" y2="26.0" stroke="#e3e3e3"/>
+<text x="38" y="29.5" class="a" text-anchor="end">6</text>
+<path d="M44.0,61.0H63.4V61.0H84.8V61.0H104.2V37.7H123.6V26.0H145.0V26.0H164.4V26.0H183.8V26.0H205.2V26.0H224.6V26.0H253.7V26.0H284.8V26.0H313.9V26.0H343.0V26.0H374.1V37.7H403.2V37.7H432.3V49.3H463.4V49.3H492.5V61.0H510.0" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="44.0" cy="61.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="63.4" cy="61.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="84.8" cy="61.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="104.2" cy="37.7" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="123.6" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="145.0" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="164.4" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="183.8" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="205.2" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="224.6" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="253.7" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="284.8" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="313.9" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="343.0" cy="26.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="374.1" cy="37.7" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="403.2" cy="37.7" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="432.3" cy="49.3" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="463.4" cy="49.3" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="492.5" cy="61.0" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/><text x="44" y="132" class="t">App container CPU, % of its 50m request (average over replicas)</text>
+<rect x="44.0" y="140" width="174.8" height="90" fill="#e6ecf4"/>
+<line x1="44" x2="510" y1="230.0" y2="230.0" stroke="#e3e3e3"/>
+<text x="38" y="233.5" class="a" text-anchor="end">0%</text>
+<line x1="44" x2="510" y1="204.3" y2="204.3" stroke="#e3e3e3"/>
+<text x="38" y="207.8" class="a" text-anchor="end">100%</text>
+<line x1="44" x2="510" y1="178.6" y2="178.6" stroke="#e3e3e3"/>
+<text x="38" y="182.1" class="a" text-anchor="end">200%</text>
+<line x1="44" x2="510" y1="152.9" y2="152.9" stroke="#e3e3e3"/>
+<text x="38" y="156.4" class="a" text-anchor="end">300%</text>
+<line x1="44" x2="510" y1="209.4" y2="209.4" stroke="#666666" stroke-dasharray="4 3"/>
+<text x="510" y="205.4" class="a" text-anchor="end">target 80%</text>
+<path d="M44.0,220.2L63.4,227.7L84.8,174.5L104.2,143.9L123.6,143.9L145.0,167.5L164.4,174.2L183.8,174.2L205.2,180.4L224.6,175.7L253.7,209.4L284.8,223.6L313.9,226.7L343.0,223.6L374.1,225.9L403.2,221.5L432.3,227.2L463.4,224.1L492.5,224.9" fill="none" stroke="#257de0" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="44.0" cy="220.2" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="63.4" cy="227.7" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="84.8" cy="174.5" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="104.2" cy="143.9" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="123.6" cy="143.9" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="145.0" cy="167.5" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="164.4" cy="174.2" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="183.8" cy="174.2" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="205.2" cy="180.4" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="224.6" cy="175.7" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="253.7" cy="209.4" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="284.8" cy="223.6" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="313.9" cy="226.7" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="343.0" cy="223.6" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="374.1" cy="225.9" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="403.2" cy="221.5" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="432.3" cy="227.2" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="463.4" cy="224.1" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/>
+<circle cx="492.5" cy="224.9" r="2.5" fill="#257de0" stroke="#fff" stroke-width="1.5"/><line x1="44" x2="510" y1="230" y2="230" stroke="#666666"/><text x="44.0" y="244" class="a" text-anchor="middle">0</text><text x="102.2" y="244" class="a" text-anchor="middle">30</text><text x="160.5" y="244" class="a" text-anchor="middle">60</text><text x="218.8" y="244" class="a" text-anchor="middle">90</text><text x="277.0" y="244" class="a" text-anchor="middle">120</text><text x="335.2" y="244" class="a" text-anchor="middle">150</text><text x="393.5" y="244" class="a" text-anchor="middle">180</text><text x="451.8" y="244" class="a" text-anchor="middle">210</text><text x="510.0" y="244" class="a" text-anchor="middle">240</text><text x="277.0" y="258" class="a" text-anchor="middle">seconds since the load started</text><text x="131.4" y="90" class="a" text-anchor="middle">load running: 8 workers, 64 req/s</text><text x="224.8" y="152" class="a">load stopped at t = 90 s</text></svg><!--/fig:scaling-->
+<figcaption><b>Figure 2.</b> Demo step 11: 8 parallel clients for 90 s (shaded), then idle. Top: Ready replicas. Bottom: the
+HPA's measured CPU of the app container as a percentage of its request; dashed line is the 80% target. Sampled every 10–15 s.</figcaption>
+</figure>
+<table>
+  <tr><th>Time (s)</th><th>Event</th><th class="n">App CPU vs request</th><th class="n">Replicas Ready</th></tr>
+  <tr><td class="n" style="text-align:left">0</td><td>Load starts (8 workers)</td><td class="n">38%</td><td class="n">3</td></tr>
+  <tr><td>~21</td><td>HPA: above target, scale to 5</td><td class="n">216%</td><td class="n">3</td></tr>
+  <tr><td>~31–36</td><td>HPA: scale to 6 (the maximum)</td><td class="n">335%</td><td class="n">5</td></tr>
+  <tr><td>~41</td><td>All 6 Ready, spread 2 per node</td><td class="n">335%</td><td class="n">6</td></tr>
+  <tr><td>90</td><td>Load stops: <b>5,832 requests, 64/s, 5,832 × HTTP 201, 0 failed</b></td><td class="n">193%</td><td class="n">6</td></tr>
+  <tr><td>~170</td><td>60 s stabilization over: scale to 5</td><td class="n">16%</td><td class="n">5</td></tr>
+  <tr><td>~200 / ~231</td><td>Scale to 4, then back to 3</td><td class="n">11–20%</td><td class="n">4 → 3</td></tr>
+</table>
+<p>Each step is also recorded in the HPA's events (<code>SuccessfulRescale … New size: 5/6/5/4/3</code>). One finding: the
+replicas got their CPU back (335% per copy at 5 Pods, about 200% at 6) but the request rate stayed near 64/s, because
+preprocess, not inference, was the limit (§7).</p>
+
+<h3>5.3 Self-healing</h3>
+<table>
+  <tr><th>Test</th><th>What happened</th></tr>
+  <tr><td>Delete one inference Pod (step 6)</td><td>A request sent the same instant returned <b>201</b>. The ReplicaSet created a replacement at once:
+  <code>1/2</code> Ready at 2 s (sidecar and app must both pass their probes), <b><code>2/2</code> at ~7 s</b>, back to 3 copies.</td></tr>
+  <tr><td>Delete the storage Pod (step 7)</td><td>Replacement Ready in ~6 s; the record read before and after is identical (§6).</td></tr>
+  <tr><td>Rolling restart under load (step 9)</td><td>All three inference Pods replaced one at a time (<code>maxSurge 1, maxUnavailable 0</code>) while a loop sent requests:
+  <b>445 requests, 445 × 201, 0 failed</b>. <code>rollout history</code> lists the revisions; <code>rollout undo</code> rolls back.</td></tr>
+  <tr><td>Reprovision (lesson 04)</td><td><code>reprovision.sh</code> deletes and re-applies the whole app; on FABRIC the saved count survives (Retain).</td></tr>
+</table>
+<p><b>The bug this section was built on.</b> At the midpoint, a rolling update that had passed once (786/786) failed 46 of 544
+on a re-run. Events showed liveness probes killing new sidecars, and <code>cpu.stat</code> showed the sidecar throttled in 410
+of 1,617 CPU periods at its 100m limit: enough to run, not enough to start Python. The fix was a <code>startupProbe</code>, a
+200m limit and 3 s probe timeouts. New Pods went from 39 s–3 min to 4–7 s Ready, and no rolling update has failed a request
+since, including the 445 above. The lesson: size limits for startup, not the average.</p>
+
+<h2>6. Persistence design and verification</h2>
+<p><b>Design.</b> Storage is the only stateful tier. It keeps projections in one SQLite file at <code>/data/projections.db</code> on a
+1 GiB PersistentVolumeClaim. SQLite allows one writer, so storage runs exactly <b>1 replica with the <code>Recreate</code>
+strategy</b> (the old Pod is gone before the new one opens the file). It uses SQLite's rollback journal, not WAL, because WAL needs
+shared memory that a network filesystem doesn't provide.</p>
+<table>
+  <tr><th></th><th>Local (k3d)</th><th>FABRIC (RKE2)</th></tr>
+  <tr><td>Provisioning</td><td>Dynamic, <code>local-path</code> StorageClass</td><td>Static PV, <code>storageClassName: ""</code>, PVC pre-bound by <code>volumeName</code></td></tr>
+  <tr><td>Backing store</td><td>A directory on the node</td><td>NFS export <code>192.168.1.1:/opt/data</code> (node1), <code>nfsvers=4.2, hard</code></td></tr>
+  <tr><td>Reclaim policy</td><td>Delete: data goes with the PVC</td><td><b>Retain</b>: the file survives deleting the PVC, PV or whole app</td></tr>
+  <tr><td>Node failure</td><td>Data is stuck on that node</td><td>Every node mounts the export, so storage can restart on any node</td></tr>
+</table>
+<p><b>Verification steps</b> (all scripted, so they can be rerun):</p>
+<ol>
+  <li><code>kubectl -n gridiron get pvc storage-data</code> shows <code>Bound</code> (to <code>gridiron-storage-nfs</code> on FABRIC).</li>
+  <li>Demo step 7 reads projection 1, deletes the storage Pod, waits for the replacement, reads projection 1 again, and compares the
+  two responses byte for byte. Result on 2026-12-09: <b>SAME RECORD</b>. The new Pod (6 s old) served a projection saved on
+  2026-11-10.</li>
+  <li>Demo step 4 lists week 8 and shows rows written by Pods that no longer exist (<code>served_by</code> names from the November
+  ReplicaSet next to today's), proof that the data outlives every Pod that wrote it.</li>
+  <li><code>reprovision.sh fabric</code> deletes the app <i>including</i> the PVC and PV, re-applies it, and compares the saved
+  count before and after. With Retain it is unchanged; on k3d (Delete) it drops to 0, which demonstrates the difference.</li>
+  <li>On node1: <code>ls -l /opt/data/gridiron-projections.db</code> shows the file outside any Pod.</li>
+</ol>
+
+<h2>7. Known limitations and future work</h2>
+<table>
+  <tr><th>Limitation</th><th>Consequence</th><th>Next step</th></tr>
+  <tr><td><b>preprocess is the throughput ceiling.</b> 447m of its 500m limit at 53 req/s.</td><td>Autoscaling inference raised capacity per request but not total requests per second (~64/s).</td>
+      <td>Give preprocess a smaller Guaranteed size and its own HPA; raise the namespace quota to fit.</td></tr>
+  <tr><td><b>storage is a single SQLite writer.</b></td><td>A single point of failure: saving pauses ~6 s while it restarts.</td>
+      <td>PostgreSQL (a StatefulSet or managed), then storage can run multiple replicas.</td></tr>
+  <tr><td><b>No backups.</b> A PVC is not a backup, and Retain is not a backup.</td><td>Corruption or an accidental delete of <code>/opt/data</code> loses everything.</td>
+      <td>A CronJob using SQLite's online-backup API to a second volume, with a tested restore.</td></tr>
+  <tr><td><b>No metrics history.</b> The sidecar emits Prometheus format, but nothing scrapes it.</td><td>Only <code>kubectl top</code>'s current view; no graphs, no alerts.</td>
+      <td>Prometheus scraping the sidecars; autoscale on request rate instead of CPU.</td></tr>
+  <tr><td><b>Re-apply resets replicas.</b> The Deployment still says <code>replicas: 3</code>.</td><td>A <code>kubectl apply</code> during a spike drops to 3 until the next HPA sync (~15 s).</td>
+      <td>Remove <code>replicas</code> from the manifest once the HPA owns it.</td></tr>
+  <tr><td><b>A baseline model.</b> The service averages the last four games.</td><td>Its numbers are not calibrated.</td>
+      <td>Serve the repository's calibrated LightGBM pipeline (<code>src/gridiron/</code>) behind the same API.</td></tr>
+  <tr><td><b>FABRIC is short-lived.</b> Slices expire, and the RKE2 installer's "stable" lookup failed twice.</td><td>A cluster must be rebuilt often.</td>
+      <td>RKE2 version pinned; one notebook cell uploads and imports images on every node. A full rebuild script is the next step.</td></tr>
+</table>
+
+<h2>8. Reproducing the results</h2>
+<pre>make cloud-test                   # 12 tests: services wired in one process
+make cloud-images cloud-cluster   # build 4 images, start 3-node k3d
+make cloud-deploy                 # lint, dry-run, apply (ENV=fabric)
+cloud/scripts/demo.sh             # all 11 steps; demo.sh N runs one
+make cloud-fabric-bundle          # amd64 images + manifests for FABRIC</pre>
+<p>On FABRIC, after the course template's RKE2 notebook cell: <code>%run -i fabric-upload.py</code> imports the images on every
+node; then on node1, <code>scripts/deploy.sh fabric</code> and <code>GRIDIRON_URL=http://192.168.1.1:30080 scripts/demo.sh</code>.
+The full lecture-to-artifact map and every measurement behind the limits are in <code>cloud/README.md</code>; the architecture of
+the research pipeline the service was scaled down from is in <code>docs/architecture.md</code>.</p>
+
+</body>
+</html>

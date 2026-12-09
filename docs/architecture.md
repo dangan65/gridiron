@@ -184,7 +184,7 @@ flowchart LR
     subgraph NS["namespace gridiron — Pod Security: restricted"]
         PRE["preprocess<br/>1 replica · Guaranteed<br/>validates + fans out"]
 
-        subgraph IPOD["inference pod (2 containers)"]
+        subgraph IPOD["inference pod × 3-6, HPA on app CPU (2 containers)"]
             SIDE["metrics_sidecar<br/>:8080 · forwards /healthz"]
             APP["app<br/>127.0.0.1:8001"]
         end
@@ -260,9 +260,9 @@ Two findings from running it, both worth more than the manifests themselves:
 
 In `cloud/`:
 
-- **It has not run on FABRIC yet.** Everything verified so far is on a local k3d cluster.
-  The course template's RKE2 agents still need to join the slice before `deploy.sh
-  fabric` can run.
+- **preprocess is the throughput ceiling.** Inference autoscales 3-6 (since the
+  midpoint); preprocess is one Guaranteed replica and used 447m of its 500m limit at
+  53 req/s. It runs on FABRIC RKE2 (deployed for the midpoint) and on local k3d.
 - **The cloud services do not use the calibrated model** — a last-4-game average stands
   in. Wiring the real pipeline behind the inference service is the obvious next step and
   is not done.

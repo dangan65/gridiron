@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The Deliverable 1 test plan (section 2.6, steps 1-7) plus the lecture topics it now
-# implements (steps 8-10), run against the live cluster.
+# implements (steps 8-11), run against the live cluster. Step 11 (autoscaling) was added
+# after the midpoint.
 #   ./demo.sh            run every step
-#   ./demo.sh 4          run one step (1-10)
+#   ./demo.sh 4          run one step (1-11)
 #   PAUSE=1 ./demo.sh    wait for Enter between steps (for recording)
 #
 # The API key is read from cloud/.api-key and never printed: commands show it as $KEY.
@@ -196,5 +197,44 @@ step10() {
   printf '  %-44s %s\n' "inference  -> internet    (not in design)" "$(probe "$inf" app http://1.1.1.1/)"
 }
 
+hpa_line() {  # one status line: elapsed, CPU vs target, replicas the HPA wants, Pods Ready
+  local t=$1 cpu want ready
+  cpu=$(kubectl -n $NS get hpa inference -o jsonpath='{.status.currentMetrics[0].containerResource.current.averageUtilization}' 2>/dev/null)
+  want=$(kubectl -n $NS get hpa inference -o jsonpath='{.status.desiredReplicas}' 2>/dev/null)
+  ready=$(kubectl -n $NS get deploy inference -o jsonpath='{.status.readyReplicas}' 2>/dev/null)
+  printf '  t=%4ss   app CPU %4s%% of request (target 80%%)   HPA wants %s   Ready %s\n' \
+    "$t" "${cpu:-?}" "${want:-?}" "${ready:-?}"
+}
+
+step11() {
+  bold "11. Autoscaling: load goes in, inference scales out; load stops, it scales back in"
+  local load_s=${LOAD_S:-90} log t=0 start
+  show "kubectl -n $NS get hpa inference"
+  kubectl -n $NS get hpa inference
+  log=$(mktemp)
+  show "WORKERS=${WORKERS:-8} SECONDS_=$load_s scripts/load.sh &     # sustained POSTs in the background"
+  WORKERS=${WORKERS:-8} SECONDS_=$load_s "$CLOUD/scripts/load.sh" > "$log" 2>&1 &
+  local loop=$!
+  start=$(date +%s)
+  while kill -0 "$loop" 2>/dev/null; do
+    hpa_line "$t"; sleep 10; t=$(( $(date +%s) - start ))
+  done
+  wait "$loop" 2>/dev/null
+  sed 's/^/  /' "$log"; rm -f "$log"
+  show "kubectl -n $NS get pods -l app.kubernetes.io/name=inference -o wide"
+  kubectl -n $NS get pods -l app.kubernetes.io/name=inference \
+    -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,NODE:.spec.nodeName,AGE:.metadata.creationTimestamp'
+  [[ "${SCALE_IN:-1}" == 1 ]] || return 0
+  bold "   ...load stopped: the HPA waits 60 s (stabilization window), then removes 1 Pod per 30 s"
+  start=$(date +%s); t=0
+  while (( t < ${SCALE_IN_TIMEOUT:-300} )); do
+    hpa_line "$t"
+    [[ "$(kubectl -n $NS get deploy inference -o jsonpath='{.spec.replicas}')" == 3 ]] && break
+    sleep 15; t=$(( $(date +%s) - start ))
+  done
+  show "kubectl -n $NS describe hpa inference   (events)"
+  kubectl -n $NS describe hpa inference | sed -n '/^Events:/,$p' | tail -8
+}
+
 if [[ -n "${1:-}" ]]; then "step$1"; exit; fi
-for i in 1 2 3 4 5 6 7 8 9 10; do "step$i"; pause; done
+for i in 1 2 3 4 5 6 7 8 9 10 11; do "step$i"; pause; done

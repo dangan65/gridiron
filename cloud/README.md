@@ -8,7 +8,7 @@ course template (`ngo-classes/fabric`). The same manifests run on a local k3d cl
 ```
                   X-API-Key (Secret)          ClusterIP :80             ClusterIP :80
  user ──► NodePort 30080 ──► preprocess ───────────────► inference ─────────────► storage ──► PVC
-          (only way in)      1 replica   POST /predict   3 replicas   POST         1 replica   local: local-path
+          (only way in)      1 replica   POST /predict   3-6 (HPA)    POST         1 replica   local: local-path
                              Guaranteed                  Burstable    /projections Guaranteed  FABRIC: NFS PV
                                                          pod = sidecar :8080                   (Retain)
                                                              └► app 127.0.0.1:8001
@@ -26,6 +26,7 @@ NetworkPolicies allow exactly the arrows above and nothing else.
 | `k8s/app/deployments/` | preprocess, inference (+ sidecar), storage |
 | `k8s/app/services/` | one NodePort (preprocess), two ClusterIP |
 | `k8s/app/policy/` | NetworkPolicies: default deny, plus the designed paths |
+| `k8s/app/autoscaling/` | HorizontalPodAutoscaler for inference: 3-6 replicas on the app container's CPU (added after the midpoint) |
 | `k8s/storage/local/` | k3d: dynamic `local-path` PVC |
 | `k8s/storage/fabric/` | FABRIC: static NFS PV + PVC on the course export `192.168.1.1:/opt/data` |
 | `services/` | the four images' source and Dockerfiles (pinned base, non-root) |
@@ -43,7 +44,8 @@ make cloud-test                  # 12 tests: the services wired together in one 
 make cloud-images                # 4 images, ghcr.io/dangan65/gridiron-*:0.2.0
 make cloud-cluster               # local only: k3d, 1 server + 2 agents, images imported
 make cloud-deploy                # ENV=local (default) or ENV=fabric
-make cloud-demo                  # the 10-step demo below
+make cloud-demo                  # the 11-step demo below
+cloud/scripts/load.sh            # sustained load (WORKERS=8, SECONDS_=120) for the autoscaling test
 make cloud-reprovision           # lesson 04: delete the app, apply it, check it comes back
 make cloud-troubleshoot SVC=inference   # lesson 06 layered checks for one Service
 make cloud-down                  # delete the local cluster
@@ -54,7 +56,7 @@ make cloud-down                  # delete the local cluster
 
 ## Demo (`scripts/demo.sh N` runs one step; `PAUSE=1` waits between steps)
 
-All ten were last run against the local cluster on 2026-11-10.
+All eleven were last run against the local k3d cluster on 2026-12-09, with the autoscaler in place.
 
 After `make cloud-reprovision` on the local cluster the saved projections are gone
 (local-path reclaim policy is Delete), so run demo step 1 again before steps 4 and 7.
@@ -65,12 +67,13 @@ After `make cloud-reprovision` on the local cluster the saved projections are go
 | 2 | Unknown player / week 25 | 404 / 422 |
 | 3 | Missing / wrong key | 401 / 401 |
 | 4 | GET by id, list a week | 200 + saved rows |
-| 5 | 50 requests | 50/50, spread 20/17/13 over 3 pods; each sidecar's count matches |
-| 6 | Delete an inference pod | recreated; a request during replacement still gets 201 |
-| 7 | Delete the storage pod | the new pod returns the identical record |
+| 5 | 50 requests | 50/50, spread 24/13/13 over 3 pods; each sidecar's count matches |
+| 6 | Delete an inference pod | recreated and Ready (2/2) in ~7 s; a request during replacement still gets 201 |
+| 7 | Delete the storage pod | new pod Ready in ~6 s; it returns the identical record |
 | 8 | `kubectl top`, QoS classes, quota usage | Guaranteed / Burstable as designed; quota 1,070m of 2 CPU requested at rest |
-| 9 | Rolling restart under load | 0 failed in 4 consecutive runs (360, 405, 376, 420 requests), after the startup-probe fix below |
+| 9 | Rolling restart under load | 445/445 on 2026-12-09; before that 0 failed in 4 consecutive runs (360, 405, 376, 420 requests), after the startup-probe fix below |
 | 10 | PSS, RBAC, NetworkPolicy | privileged pod rejected; can-i answers as designed; 2 paths allowed, 3 blocked |
+| 11 | Autoscaling under load (new since the midpoint) | 8 workers for 90 s: 5,832/5,832 at 64 req/s; HPA 3 → 5 → 6, all 6 Ready ~40 s after load began; back to 3 about 140 s after it stopped |
 
 ## Lecture concepts and where they are used
 
@@ -87,6 +90,7 @@ After `make cloud-reprovision` on the local cluster the saved projections are go
 | 07 | SQLite needs a single writer, even on NFS | storage = 1 replica + `Recreate` (same as the stateful-web lab); RWOP not usable, since in-tree NFS isn't CSI; rollback journal, not WAL |
 | 09 | Observe before you size | `kubectl top` under 300 requests set every request/limit; the measurements are in the manifest comments |
 | 10 | Requests vs limits, QoS, ResourceQuota, LimitRange | Guaranteed for single-copy tiers, Burstable for replicated inference; quota + defaults in `bootstrap/01-quota.yaml` |
+| 10 | Horizontal Pod Autoscaling (observe → control) | `app/autoscaling/inference-hpa.yaml`: ContainerResource CPU on the app container, 3-6 replicas, max sized to fit the quota; step 11 |
 | 13 | NodePort as a proto-LoadBalancer, `externalTrafficPolicy` | Kept at `Cluster`: with one preprocess replica, `Local` would make other nodes refuse |
 | 14 | Core RBAC: users → roles → permissions, least privilege | `gridiron-viewer` Role: read-only, no Secrets, no exec; checked with `kubectl auth can-i` |
 | 15 | 4C defense in depth | Code: constant-time key check. Container: non-root, read-only rootfs, drop ALL. Cluster: PSS restricted, no SA tokens, NetworkPolicy |
@@ -111,6 +115,19 @@ After `make cloud-reprovision` on the local cluster the saved projections are go
 - **Sizing:** preprocess ~45Mi / 140m at 15 requests/s, storage ~34Mi / 50m, inference
   app ~40Mi / 100m, sidecar ~36Mi / 15m. Requests sit just above steady state; limits
   leave room for startup and bursts.
+
+## Since the midpoint
+
+- **Autoscaling.** A HorizontalPodAutoscaler now sizes inference between 3 and 6
+  replicas on the app container's CPU (target 80% of its 50m request). Before it, the
+  replica count was fixed at 3 whatever the load. Demo step 11 and `scripts/load.sh`
+  show it: on k3d, 8 workers for 90 s (64 req/s, 5,832 requests, 0 failed) took it from
+  3 to 6 Ready replicas in about 40 s, and it returned to 3 about 140 s after the load
+  stopped (60 s stabilization window, then one Pod per 30 s).
+- **What the load test found.** At 53 req/s preprocess used 447m of its 500m limit,
+  while each inference app used 85-179m. Inference now scales; preprocess is a single
+  Guaranteed replica, so it is the throughput ceiling. See "Known limits".
+- **Measured again.** Every demo step was re-run on 2026-12-09 with the HPA in place.
 
 ## FABRIC deployment
 
@@ -167,7 +184,8 @@ GRIDIRON_URL=http://192.168.1.1:30080 scripts/reprovision.sh fabric   # count sh
 holds NodePort 30080, and the API server refuses a second claim on a port. It skips
 `yamllint` when the node doesn't have it; the server-side dry run still runs.
 
-**Status: not yet run on FABRIC.** The steps above are untested there. Three template
+**Status: deployed and demonstrated on a three-node FABRIC RKE2 slice for the midpoint
+(November 2026), using the pinned RKE2 version below.** Before that, three template
 runs have not produced a cluster: GATECH (2026-10-27) lost both agents' SSH connections
 during `Install RKE2 agent`; GPN (2026-11-06) failed at `Install RKE2 server` because
 `update.rke2.io` returned 404 for the "stable" channel, so the installer asked GitHub
@@ -181,6 +199,10 @@ within the hour. The local copy of the template now pins
   `src/gridiron/`. Its numbers have not been through the calibration gate.
 - preprocess and storage are single replicas, so each is a single point of failure.
   Storage can't scale out on SQLite; that would need a network database (PostgreSQL).
+- preprocess is the throughput ceiling: 447m of its 500m limit at 53 req/s. Scaling it
+  needs a lower Guaranteed size per replica, or a larger namespace quota, and its own HPA.
+- `kubectl apply` resets inference to `replicas: 3` while the HPA has it higher. With
+  min 3 that never goes below the floor, and the HPA restores the count on its next sync.
 - `kubectl top` is current-state only. The sidecar already emits Prometheus-format
   metrics, but nothing scrapes them yet, so there is no history.
 - A PVC is not a backup, and Retain is not a backup. Nothing backs up the database.
