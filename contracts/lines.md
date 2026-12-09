@@ -31,7 +31,7 @@ So: the user copies the props table from whatever odds page they already read in
 `data/lines/inbox/`, and `make lines` parses it. Sixty seconds a week, nothing to break.
 
 **No paid API keys, vendors or quota'd free tiers** (superseded wording — see D-0051: the
-user's own account logins are permitted, in `.secrets/`). A agent wanting a source
+user's own account logins are permitted, in `.secrets/`). An agent wanting a source
 that needs a paid signup reports it as a finding.
 
 ---

@@ -1,6 +1,6 @@
 # Contract — `features`
 
-**Owner:** the orchestrator. Agents read this; they do not edit it. A agent that wants a
+**Owner:** the orchestrator. Agents read this; they do not edit it. An agent that wants a
 change returns a request.
 
 **Authored:** 2026-09-17, at the close of Phase 0, from the measurements in

@@ -39,29 +39,6 @@ The second cannot be backtested for props, and since D-0048 it is out of scope: 
 archive is kept. What *is* forward-tested is the projection itself — every board appends
 the served model's pre-kickoff numbers to `data/derived/forward_log.parquet`.
 
-## Orchestration model — the orchestrator decides everything
-
-**The orchestrator is the orchestrator and the sole decision-maker.** No agent has authority to
-block, veto, reject, or override anything. Agents investigate, build, and report.
-
-The orchestrator:
-
-1. Reads `STATUS.md` for where the build is. `PLAN.md` is the original phase
-   plan; its Phases 6-7 are cancelled (D-0048) and must not be built.
-2. Dispatches agents from `agents/`.
-3. Reviews every agent's returned diff against the phase's **Definition of Done**.
-4. Owns the schema contracts in `contracts/`. Agents read them; only the orchestrator changes
-   them. A agent that wants a schema change returns a request, not an edit.
-5. **Resolves every finding.** Agents report problems as *findings with a
-   recommendation*. The orchestrator accepts, modifies, or overrides.
-6. Maintains `STATUS.md` and `DECISIONS.md`.
-
-Every override gets a `DECISIONS.md` entry. The one place this does real work: if the orchestrator
-overrides a leakage or calibration finding, the report carries that caveat, so the
-numbers aren't later read as clean when they aren't.
-
-Agents are cheap; orchestrator context is expensive. Push work down.
-
 ## Stack — free, open source, local
 
 | Layer | Choice |
@@ -198,7 +175,7 @@ there.
   - Credentials live in `.secrets/` (gitignored) or the environment. **Never** in the
     repo, never in a committed file, never in a Parquet cache, never echoed to a log or
     a generated report.
-  - The user writes them; a agent never asks the user to paste a credential into
+  - The user writes them; an agent never asks the user to paste a credential into
     conversation, because the transcript is retained.
   - A missing credential degrades to "that source is unavailable", never to a crash and
     never to a silent empty.
@@ -258,7 +235,7 @@ Consequences, which are binding:
 
 ```
 gridiron/
-├── PROJECT.md                 # you are here
+├── PROJECT.md                # you are here
 ├── STATUS.md                 # where the build is — read first
 ├── DECISIONS.md              # every ruling, newest at the bottom
 ├── AUDIT.md                  # the 2026-10-14 audit and its remediation

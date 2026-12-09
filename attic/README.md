@@ -12,10 +12,6 @@ Restore any of it by moving the file back to its original path under the repo ro
 
 | File | Was |
 |---|---|
-| `agents/frontend-dashboard.md` | React + Vite + Tailwind dashboard agent |
-| `agents/infra-local-domain.md` | Caddy / local TLS / Makefile agent |
-| `agents/api-backend.md` | FastAPI service agent |
-| `skills/local-domain/` | Caddy + `.localhost` + internal TLS skill |
 | `infra/Caddyfile` | Native reverse proxy (already fixed: :8443, dual-stack bind, in-repo log path) |
 | `infra/Caddyfile.container` | Container variant (still had the `../` log-path bug) |
 | `infra/compose.yml` | Optional compose path (referenced two Containerfiles that never existed) |

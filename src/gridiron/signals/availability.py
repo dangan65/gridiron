@@ -391,7 +391,7 @@ def measure_active_rate_by_status(con: duckdb.DuckDBPyConnection) -> pl.DataFram
 # Position splitting and post-hoc calibration (2026-09-17 revision)
 # --------------------------------------------------------------------------------
 #
-# the orchestrator's independent re-measurement found what the pooled decile view in the first
+# The orchestrator's independent re-measurement found what the pooled decile view in the first
 # pass of this module concealed:
 #
 #  - RB/WR/TE: a *broad, systematic* over-prediction across the whole mid-band

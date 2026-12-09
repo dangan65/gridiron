@@ -4,7 +4,7 @@ Everything in this directory except this README is gitignored. Credential files 
 never committed, cached, logged, or printed into a generated report. A missing
 credential makes that source "unavailable", never a crash (PROJECT.md, D-0051).
 
-Write the files yourself — do not paste credential values into a assistant conversation,
+Write the files yourself — do not paste credential values into an AI chat tool,
 because the transcript is retained. Environment variables work too:
 `GRIDIRON_<PLATFORM>_<KEY>` (e.g. `GRIDIRON_ESPN_ESPN_S2`), see
 `src/gridiron/fantasy/credentials.py`.

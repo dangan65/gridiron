@@ -150,7 +150,7 @@ def test_boundary_season_predictions_are_unaffected_by_a_later_seasons_data() ->
 
 
 def test_calibrator_is_never_fit_on_the_season_it_scores() -> None:
-    """the orchestrator's explicit ruling: pin the specific bug of a calibrator fit on its own
+    """The orchestrator's explicit ruling: pin the specific bug of a calibrator fit on its own
     scored season, the way the walk-forward-fallback bug was pinned above.
 
     Construct three synthetic seasons sharing the identical raw-score distribution.

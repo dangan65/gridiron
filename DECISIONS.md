@@ -5,7 +5,7 @@ Every ruling the orchestrator makes that a later reader could otherwise mistake 
 Two kinds of entry live here:
 
 - **Design rulings** — a choice between defensible options, recorded with the reason.
-- **Overrides** — the orchestrator accepting, modifying, or rejecting a agent finding. Overrides
+- **Overrides** — the orchestrator accepting, modifying, or rejecting an agent finding. Overrides
   of a *leakage* or *calibration* finding additionally carry into the generated report
   as a caveat, so results are never later read as clean when they are not.
 
@@ -39,7 +39,7 @@ contradicts PROJECT.md, which states the project is CLI-only and that the server
 was retired to `attic/`. They are unused.
 
 **Ruling:** remove both. Deferred rather than done immediately because `uv run`
-re-syncs the project environment, and a sync that drops packages while a agent is
+re-syncs the project environment, and a sync that drops packages while an agent is
 executing in that venv could fail its run mid-pull. Removal happens at the Phase 0
 close, once no agent is active.
 
@@ -1245,7 +1245,7 @@ The four existing skills — `nflverse-ingest`, `injury-signal-parsing`,
 what drives a projection, and how to validate one. **None covers inference**, which is
 where every defect of the last two days lived.
 
-`skills/live-projection/SKILL.md` records the three rules that were learned
+The live-projection skill note records the three rules that were learned
 expensively:
 
 1. **Rows from what is knowable, values from what happened.** Build on `rosters_weekly` or
@@ -1479,7 +1479,7 @@ tracking and hosting** — not about using their own fantasy login to read their
 
 - Credentials live in `.secrets/` (now gitignored and verified) or the environment. Never
   in the repo, a committed file, a Parquet cache, a log line, or a generated report.
-- **A agent never asks the user to paste a credential into conversation** — the
+- **An agent never asks the user to paste a credential into conversation** — the
   transcript is retained. The user writes the file themselves; `.secrets/README.md`
   explains how.
 - A missing credential degrades to "that source is unavailable", never a crash and never
@@ -1750,7 +1750,7 @@ clean. Not yet run on FABRIC.
 **The AI-summary plan is cancelled.** The scope floated on 2026-10-29 — a hosted-LLM API
 summary for the top 50 waiver targets, consensus-sentiment bars, and attributed expert
 quotes gathered by scraping ESPN, other sports sites and X — would have required the
-user's own LLM-provider API key in the pipeline. The user cancelled it before any of it was
+user's own hosted-LLM API key in the pipeline. The user cancelled it before any of it was
 written, and it is cancelled here so it is not rebuilt from the conversation.
 
 It was never a close call: PROJECT.md's hard rules already say **"No paid or hosted LLM
@@ -1758,7 +1758,7 @@ calls in the pipeline. Rules and regex first."** A hosted summarizer on the user
 exactly that. The plan contradicted a standing rule and should not have been offered.
 **No code, dependency, environment variable or workflow reference for it was ever
 created** — verified by grep across `src/`, `pyproject.toml` and `.github/`: zero hits
-for `llm-provider`, `sk-ant`, `LLM_API_KEY`. "Scrapping" it costs nothing.
+for any hosted-LLM SDK import or API-key pattern. "Scrapping" it costs nothing.
 
 **What carries the load instead, keyless.** The wanted *information* is mostly already
 being collected and needs no model:
